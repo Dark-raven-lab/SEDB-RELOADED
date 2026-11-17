@@ -1,5 +1,6 @@
 ﻿using DSharpPlus;
 using DSharpPlus.Entities;
+using DSharpPlus.EventArgs;
 using Sandbox.Game.Multiplayer;
 using Sandbox.Game.World;
 using System;
@@ -21,7 +22,6 @@ namespace SEDiscordBridge
         private readonly DiscordActivity game = new DiscordActivity();
         private string lastMessage = "";
         private ulong botId = 0;
-        private int retry = 0;
         public DiscordConfiguration DiscordConfiguration { get; set; }
         public bool Ready { get; set; } = false;
         public static DiscordClient Discord { get; set; }
@@ -46,14 +46,6 @@ namespace SEDiscordBridge
             RegisterDiscord().ConfigureAwait(false).GetAwaiter().GetResult();
         }
 
-        private async void RunGameTask(Action obj)
-        {
-            if (Plugin.Torch.CurrentSession != null)
-                await Plugin.Torch.InvokeAsync(obj);
-            else
-                await Task.Run(obj);
-        }
-
         public void StopDiscord()
         {
             DisconnectDiscord();
@@ -67,7 +59,7 @@ namespace SEDiscordBridge
 
         private Task RegisterDiscord()
         {
-            if (Plugin.Config.BotToken == null || Plugin.Config.BotToken == string.Empty)
+            if (string.IsNullOrEmpty(Plugin.Config.BotToken))
                 return Task.CompletedTask;
 
             try
@@ -96,10 +88,10 @@ namespace SEDiscordBridge
             Discord.SocketClosed += Discord_SocketError;
             Discord.Zombied += Discord_Zombied;
 
-            Discord.Ready += async (c, e) =>
+            Discord.Ready += (c, e) =>
             {
                 Ready = true;
-                await Task.CompletedTask;
+                return Task.CompletedTask;
             };
 
             return Task.CompletedTask;
@@ -114,7 +106,7 @@ namespace SEDiscordBridge
             }
         }
 
-        private Task Discord_SocketError(DiscordClient discord, DSharpPlus.EventArgs.SocketCloseEventArgs e)
+        private Task Discord_SocketError(DiscordClient discord, SocketCloseEventArgs e)
         {
             Ready = false;
 
@@ -123,7 +115,7 @@ namespace SEDiscordBridge
             return Task.CompletedTask;
         }
 
-        private Task Discord_Zombied(DiscordClient discord, DSharpPlus.EventArgs.ZombiedEventArgs e)
+        private Task Discord_Zombied(DiscordClient discord, ZombiedEventArgs e)
         {
             Discord.ReconnectAsync();
 
@@ -156,9 +148,8 @@ namespace SEDiscordBridge
                 if (Ready && Plugin.Config.SimChannel.Length > 0)
                 {
                     DiscordChannel chann = Discord.GetChannelAsync(ulong.Parse(Plugin.Config.SimChannel)).Result;
-                    //mention
-                    msg = MentionNameToID(msg, chann);
-                    msg = Plugin.Config.SimMessage.Replace("{ts}", TimeZone.CurrentTimeZone.ToLocalTime(DateTime.Now).ToString());
+                    // Admin-written text: its mentions (default "@here") ping as before.
+                    msg = Plugin.Config.SimMessage.Replace("{ts}", Timestamp());
                     botId = Discord.SendMessageAsync(chann, msg.Replace("/n", "\n")).Result.Author.Id;
                 }
             }
@@ -168,75 +159,51 @@ namespace SEDiscordBridge
             }
         }
 
-        public async Task SendChatMessage(string user, string msg)
+        public Task SendChatMessage(string user, string msg)
         {
-            if (lastMessage.Equals(user + msg)) return;
+            if (lastMessage.Equals(user + msg) || !Ready)
+                return Task.CompletedTask;
 
-            if (Ready && Plugin.Config.ChatChannelId.Length > 0)
-            {
-                var OriginalMsg = msg;
-                foreach (var chanID in Plugin.Config.ChatChannelId.Split(' ')) {
-                    DiscordChannel chann = Discord.GetChannelAsync(ulong.Parse(chanID)).Result;
-                    //mention
-                    msg = MentionNameToID(OriginalMsg, chann);
+            foreach (var chanID in Plugin.Config.ChatChannelId.Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries))
+                SendGameMessageToChannel(chanID, user, msg, Plugin.Config.Format);
 
-                    if (user != null)
-                        msg = Plugin.Config.Format.Replace("{msg}", msg).Replace("{p}", user).Replace("{ts}", TimeZone.CurrentTimeZone.ToLocalTime(DateTime.Now).ToString());
-
-                    try {
-                        botId = Discord.SendMessageAsync(chann, msg.Replace("/n", "\n")).Result.Author.Id;
-                    }
-                    catch (DSharpPlus.Exceptions.RateLimitException) {
-                        if (retry <= 5) {
-                            retry++;
-                            await SendChatMessage(user, msg);
-                            retry = 0;
-                        }
-                        else {
-                            SEDiscordBridgePlugin.Log.Fatal($"Aborting send chat message (Too many attempts)");
-                            SEDiscordBridgePlugin.Log.Warn($"Message: {msg}");
-                        }
-                    }
-                    catch (DSharpPlus.Exceptions.RequestSizeException) {
-                        SEDiscordBridgePlugin.Log.Fatal($"Aborting send chat message (Request too large)");
-                        SEDiscordBridgePlugin.Log.Warn($"Message: {msg}");
-                        retry = 0;
-                    }
-                    catch (System.Net.Http.HttpRequestException) {
-                        SEDiscordBridgePlugin.Log.Fatal($"Unable to send message");
-                        SEDiscordBridgePlugin.Log.Warn($"Message: {msg}");
-                    }
-                    catch (DSharpPlus.Exceptions.NotFoundException) {
-                        SEDiscordBridgePlugin.Log.Fatal($"Could not find channel with ID of {chanID}");
-                    }
-                }
-            }       
+            return Task.CompletedTask;
         }
 
         public void SendFacChatMessage(string user, string msg, string facName)
         {
+            if (!Ready)
+                return;
+
+            foreach (var chId in Plugin.Config.FactionChannels.Where(c => c.Split(':')[0].Equals(facName)))
+                SendGameMessageToChannel(chId.Split(':')[1], user, msg, Plugin.Config.FacFormat);
+        }
+
+        /// <summary>
+        /// Sends a game chat message to one Discord channel. Each channel formats the original text,
+        /// and a failure is logged for that channel only, so the other channels still get the message.
+        /// Rate limits need no retry here: DSharpPlus waits and requeues the request itself.
+        /// </summary>
+        private void SendGameMessageToChannel(string channelId, string user, string text, string format)
+        {
+            var formatted = text;
             try
             {
-                var channelIds = Plugin.Config.FactionChannels.Where(c => c.Split(':')[0].Equals(facName));
+                DiscordChannel chann = Discord.GetChannelAsync(ulong.Parse(channelId)).Result;
 
-                if (Ready && channelIds.Count() > 0)
-                {
-                    foreach (var chId in channelIds)
-                    {
-                        DiscordChannel chann = Discord.GetChannelAsync(ulong.Parse(chId.Split(':')[1])).Result;
-                        //mention
-                        msg = MentionNameToID(msg, chann);
+                var allowedMentions = new List<IMention>();
+                formatted = MentionNameToID(text, chann, allowedMentions);
 
-                        if (user != null)
-                            msg = Plugin.Config.FacFormat.Replace("{msg}", msg).Replace("{p}", user).Replace("{ts}", TimeZone.CurrentTimeZone.ToLocalTime(DateTime.Now).ToString());
+                if (user != null)
+                    formatted = format.Replace("{msg}", formatted).Replace("{p}", user).Replace("{ts}", Timestamp());
 
-                        botId = Discord.SendMessageAsync(chann, msg.Replace("/n", "\n")).Result.Author.Id;
-                    }
-                }
+                botId = SendWithAllowedMentions(chann, formatted.Replace("/n", "\n"), allowedMentions).Result.Author.Id;
             }
             catch (Exception e)
             {
-                SEDiscordBridgePlugin.Log.Error($"SendFacChatMessage: {e.Message}");
+                // .Result wraps the real error (NotFound, RequestSize, HTTP) in an AggregateException.
+                var error = (e as AggregateException)?.GetBaseException() ?? e;
+                SEDiscordBridgePlugin.Log.Error(error, $"Could not send chat message to Discord channel {channelId}: {formatted}");
             }
         }
 
@@ -253,10 +220,14 @@ namespace SEDiscordBridge
                         if (user.StartsWith("ID:"))
                             return;
 
+                        // The player name is untrusted: "@everyone" or "<@&role>" in a name must not ping.
+                        // The admin-written template keeps its mentions.
+                        user = BreakMentions(user);
+
                         if (obj != null && Plugin.Config.DisplaySteamId)
                             user = $"{user} ({obj.SteamId})";
 
-                        msg = msg.Replace("{p}", user).Replace("{ts}", TimeZone.CurrentTimeZone.ToLocalTime(DateTime.Now).ToString());
+                        msg = msg.Replace("{p}", user).Replace("{ts}", Timestamp());
                     }
 
                     botId = Discord.SendMessageAsync(chann, msg.Replace("/n", "\n")).Result.Author.Id;
@@ -268,201 +239,295 @@ namespace SEDiscordBridge
             }
         }
 
-        public string GetName(ulong userID) {
-            string discordname;
-            var guilds = Discord.Guilds;
-
-            foreach (var guildID in guilds) {
-                var Guild = Discord.GetGuildAsync(guildID.Key).Result;
-                return discordname = Guild.GetMemberAsync(userID).Result.DisplayName;
-            }
+        /// <summary>
+        /// Display name of the user in the first guild the bot is in, or null when the bot is in no guild.
+        /// </summary>
+        public string GetName(ulong userID)
+        {
+            foreach (var guildId in Discord.Guilds.Keys)
+                return Discord.GetGuildAsync(guildId).Result.GetMemberAsync(userID).Result.DisplayName;
 
             return null;
         }
 
-        private Task Discord_MessageCreated(DiscordClient discord, DSharpPlus.EventArgs.MessageCreateEventArgs e)
+        /// <summary>
+        /// The "{ts}" placeholder value: local date and time.
+        /// </summary>
+        private static string Timestamp()
         {
-            bool cmdConditionMatch = false;
-            dynamic cmdPrefixes = Plugin.Config.CommandPrefix;
-            string matchedPrefix = "";
-            cmdPrefixes = cmdPrefixes.Split();
+            return TimeZone.CurrentTimeZone.ToLocalTime(DateTime.Now).ToString();
+        }
 
-            if (!e.Author.IsBot || (!botId.Equals(e.Author.Id) && Plugin.Config.BotToGame))
+        private Task Discord_MessageCreated(DiscordClient discord, MessageCreateEventArgs e)
+        {
+            // Other bots pass only with BotToGame, and never this bot itself.
+            if (e.Author.IsBot && (botId == e.Author.Id || !Plugin.Config.BotToGame))
+                return Task.CompletedTask;
+
+            if (TryGetCommand(e, out var cmdArgs))
             {
-                string comChannelId = Plugin.Config.CommandChannelId;
-                if (!string.IsNullOrEmpty(comChannelId))
-                {
-                    foreach (string prefix in cmdPrefixes) {
-                        if (Plugin.Config.CommandChannelId.Contains(e.Channel.Id.ToString()) && e.Message.Content.StartsWith(prefix)) {
-                            cmdConditionMatch = true;
-                            matchedPrefix = prefix;
-                        }
-                    }
-
-                    //execute commands
-                    if (cmdConditionMatch)
-                    {
-                        var cmdArgs = e.Message.Content.Substring(matchedPrefix.Length);
-                        var cmd = cmdArgs.Split(' ')[0];
-
-                        // Check for permission
-                        if (Plugin.Config.CommandPerms.Count() > 0)
-                        {
-                            var userId = e.Author.Id.ToString();
-                            bool hasRolePerm = e.Guild.GetMemberAsync(e.Author.Id).Result.Roles.Where(r => Plugin.Config.CommandPerms.Where(c => c.Split(':')[0].Equals(r.Id.ToString())).Any()).Any();
-
-                            if (Plugin.Config.CommandPerms.Where(c =>
-                            {
-                                if (!hasRolePerm && !c.Split(':')[0].Equals(userId))
-                                    return true;
-                                else
-                                if ((c.Split(':')[0].Equals(userId) || hasRolePerm) && (c.Split(':')[1].Equals(cmd) || c.Split(':')[1].Equals("*")))
-                                    return false;
-
-                                return true;
-                            }).Any())
-                            {
-                                SendCmdResponse($"No permission for command: {cmd}", e.Channel, DiscordColor.Red, cmd);
-                                return Task.CompletedTask;
-                            }
-                        }
-
-                        if (Plugin.Torch.CurrentSession?.State == TorchSessionState.Loaded)
-                        {
-                            var manager = Plugin.Torch.CurrentSession.Managers.GetManager<CommandManager>();
-                            var command = manager.Commands.GetCommand(cmdArgs, out string argText);
-
-                            if (command == null)
-                                SendCmdResponse($"Command not found: {cmdArgs}", e.Channel, DiscordColor.Red, cmd);
-                            else
-                            {
-                                var cmdPath = string.Join(".", command.Path);
-                                var splitArgs = Regex.Matches(argText, "(\"[^\"]+\"|\\S+)").Cast<Match>().Select(x => x.ToString().Replace("\"", "")).ToList();
-                                SEDiscordBridgePlugin.Log.Trace($"Invoking {cmdPath} for server.");
-
-                                var context = new SEDBCommandHandler(Plugin.Torch, command.Plugin, Sync.MyId, argText, splitArgs)
-                                {
-                                    ResponeChannel = e.Channel
-                                };
-                                context.OnResponse += OnCommandResponse;
-                                var invokeSuccess = false;
-                                Plugin.Torch.InvokeBlocking(() => invokeSuccess = command.TryInvoke(context));
-                                SEDiscordBridgePlugin.Log.Debug($"invokeSuccess {invokeSuccess}");
-                                if (!invokeSuccess)
-                                    SendCmdResponse($"Error executing command: {cmdArgs}", e.Channel, DiscordColor.Red, cmd);
-
-                                SEDiscordBridgePlugin.Log.Info($"Server ran command '{cmdArgs}'");
-                            }
-                        }
-                        else
-                            SendCmdResponse("Error: Server is not running.", e.Channel, DiscordColor.Red, cmd);
-
-                        return Task.CompletedTask;
-                    }
-                }
-
-                //send to global
-                if (Plugin.Config.ChatChannelId.Contains(e.Channel.Id.ToString()))
-                {
-                    string sender = Plugin.Config.ServerName;
-
-                    if (!Plugin.Config.AsServer)
-                    {
-                        if (Plugin.Config.UseNicks)
-                        {
-                            var user = e.Guild.GetMemberAsync(e.Author.Id).Result;
-                            sender = user.Nickname;
-                            if (string.IsNullOrWhiteSpace(sender))
-                            {
-                                sender = user.Username;
-                            }
-                        }
-                        else
-                            sender = e.Guild.GetMemberAsync(e.Author.Id).Result.Username;
-                    }
-
-                    var manager = Plugin.Torch?.CurrentSession?.Managers?.GetManager<IChatManagerServer>();
-                    if (manager != null) {
-                        var dSender = Plugin.Config.Format2.Replace("{p}", sender);
-                        var msg = MentionIDToName(e.Message);
-                        lastMessage = dSender + msg;
-                    	manager.SendMessageAsOther(dSender, msg,
-                        	typeof(MyFontEnum).GetFields().Select(x => x.Name).Where(x => x.Equals(Plugin.Config.GlobalColor)).First());
-                    }
-                }
-
-                //send to faction
-                var channelIds = Plugin.Config.FactionChannels.Where(c => e.Channel.Id.Equals(ulong.Parse(c.Split(':')[1])));
-                if (channelIds.Count() > 0)
-                {
-                    foreach (var chId in channelIds)
-                    {
-                        IEnumerable<IMyFaction> facs = MySession.Static.Factions.Factions.Values.Where(f => f.Name.Equals(chId.Split(':')[0]));
-                        if (facs.Count() > 0)
-                        {
-                            IMyFaction fac = facs.First();
-                            foreach (MyFactionMember mb in fac.Members.Values)
-                            {
-                                if (!MySession.Static.Players.GetOnlinePlayers().Any(p => p.Identity.IdentityId.Equals(mb.PlayerId)))
-                                    continue;
-
-                                ulong steamid = MySession.Static.Players.TryGetSteamId(mb.PlayerId);
-                                string sender = Plugin.Config.ServerName;
-                                if (!Plugin.Config.AsServer)
-                                {
-                                    if (Plugin.Config.UseNicks)
-                                    {
-                                        var user = e.Guild.GetMemberAsync(e.Author.Id).Result;
-                                        sender = user.Nickname;
-                                        if (string.IsNullOrWhiteSpace(sender))
-                                        {
-                                            sender = user.Username;
-                                        }
-                                    }
-                                    else
-                                        sender = e.Author.Username;
-                                }
-
-                                var manager = Plugin.Torch?.CurrentSession?.Managers?.GetManager<IChatManagerServer>();
-                                if (manager != null)
-                                {
-                                    var dSender = Plugin.Config.FacFormat2.Replace("{p}", sender);
-                                    var msg = MentionIDToName(e.Message);
-                                    lastMessage = dSender + msg;
-                                	manager.SendMessageAsOther(dSender, msg,
-                                    	typeof(MyFontEnum).GetFields().Select(x => x.Name).Where(x => x.Equals(Plugin.Config.FacColor)).First(), steamid);
-                                }
-                            }
-                        }
-                    }
-                }
+                ExecuteDiscordCommand(e, cmdArgs);
+                return Task.CompletedTask;
             }
+
+            // Discord REST calls (names, mentions) stay on this Discord thread; only the chat send
+            // and the faction/player lookups run on the game thread.
+            if (Plugin.Config.ChatChannelId.Contains(e.Channel.Id.ToString()))
+                RelayToGlobalChat(e);
+
+            RelayToFactionChat(e);
             return Task.CompletedTask;
+        }
+
+        /// <summary>
+        /// True when the message is in a command channel and starts with a command prefix;
+        /// <paramref name="cmdArgs"/> is the text after the prefix.
+        /// </summary>
+        private static bool TryGetCommand(MessageCreateEventArgs e, out string cmdArgs)
+        {
+            cmdArgs = null;
+
+            var commandChannels = Plugin.Config.CommandChannelId;
+            if (string.IsNullOrEmpty(commandChannels) || !commandChannels.Contains(e.Channel.Id.ToString()))
+                return false;
+
+            // Several prefixes may be configured, separated by spaces; the last matching one wins.
+            string matchedPrefix = null;
+            // RemoveEmptyEntries: a double or trailing space must not create an empty prefix that matches everything.
+            foreach (var prefix in Plugin.Config.CommandPrefix.Split((char[])null, StringSplitOptions.RemoveEmptyEntries))
+            {
+                if (e.Message.Content.StartsWith(prefix))
+                    matchedPrefix = prefix;
+            }
+
+            if (matchedPrefix == null)
+                return false;
+
+            cmdArgs = e.Message.Content.Substring(matchedPrefix.Length);
+            return true;
+        }
+
+        private void ExecuteDiscordCommand(MessageCreateEventArgs e, string cmdArgs)
+        {
+            var cmd = cmdArgs.Split(' ')[0];
+
+            if (Plugin.Config.CommandPerms.Count > 0 && !HasCommandPermission(e, cmd))
+            {
+                SendCmdResponse($"No permission for command: {cmd}", e.Channel, DiscordColor.Red, cmd);
+                return;
+            }
+
+            if (Plugin.Torch.CurrentSession?.State != TorchSessionState.Loaded)
+            {
+                SendCmdResponse("Error: Server is not running.", e.Channel, DiscordColor.Red, cmd);
+                return;
+            }
+
+            var manager = Plugin.Torch.CurrentSession.Managers.GetManager<CommandManager>();
+            var command = manager.Commands.GetCommand(cmdArgs, out string argText);
+            if (command == null)
+            {
+                SendCmdResponse($"Command not found: {cmdArgs}", e.Channel, DiscordColor.Red, cmd);
+                return;
+            }
+
+            var splitArgs = Regex.Matches(argText, "(\"[^\"]+\"|\\S+)").Cast<Match>().Select(x => x.ToString().Replace("\"", "")).ToList();
+            SEDiscordBridgePlugin.Log.Trace($"Invoking {string.Join(".", command.Path)} for server.");
+
+            var context = new SEDBCommandHandler(Plugin.Torch, command.Plugin, Sync.MyId, argText, splitArgs)
+            {
+                ResponeChannel = e.Channel
+            };
+            context.OnResponse += OnCommandResponse;
+
+            var invokeSuccess = false;
+            Plugin.Torch.InvokeBlocking(() => invokeSuccess = command.TryInvoke(context));
+            SEDiscordBridgePlugin.Log.Debug($"invokeSuccess {invokeSuccess}");
+            if (!invokeSuccess)
+                SendCmdResponse($"Error executing command: {cmdArgs}", e.Channel, DiscordColor.Red, cmd);
+
+            SEDiscordBridgePlugin.Log.Info($"Server ran command '{cmdArgs}'");
+        }
+
+        private void RelayToGlobalChat(MessageCreateEventArgs e)
+        {
+            var dSender = Plugin.Config.Format2.Replace("{p}", GetDiscordSenderName(e));
+            var msg = MentionIDToName(e.Message);
+            var font = ResolveFont(Plugin.Config.GlobalColor);
+            lastMessage = dSender + msg;
+
+            SEDiscordBridgePlugin.RunOnGameThread(() =>
+                Plugin.ChatManager?.SendMessageAsOther(dSender, msg, font),
+                "SEDB global chat from Discord");
+        }
+
+        /// <summary>
+        /// Sends the message to the online members of every faction bound to this channel ("Faction:channelId").
+        /// </summary>
+        private void RelayToFactionChat(MessageCreateEventArgs e)
+        {
+            var factionNames = Plugin.Config.FactionChannels
+                .Select(c => c.Split(':'))
+                .Where(p => p.Length > 1 && ulong.TryParse(p[1].Trim(), out var id) && id == e.Channel.Id)
+                .Select(p => p[0])
+                .ToList();
+
+            if (factionNames.Count == 0)
+                return;
+
+            var dSender = Plugin.Config.FacFormat2.Replace("{p}", GetDiscordSenderName(e));
+            var msg = MentionIDToName(e.Message);
+            var font = ResolveFont(Plugin.Config.FacColor);
+
+            SEDiscordBridgePlugin.RunOnGameThread(() =>
+            {
+                var manager = Plugin.ChatManager;
+                if (manager == null)
+                    return;
+
+                var online = new HashSet<long>(MySession.Static.Players.GetOnlinePlayers()
+                    .Where(p => p.Identity != null)
+                    .Select(p => p.Identity.IdentityId));
+
+                foreach (var factionName in factionNames)
+                {
+                    IMyFaction fac = MySession.Static.Factions.Factions.Values.FirstOrDefault(f => f.Name.Equals(factionName));
+                    if (fac == null)
+                        continue;
+
+                    foreach (MyFactionMember member in fac.Members.Values)
+                    {
+                        if (!online.Contains(member.PlayerId))
+                            continue;
+
+                        // Echo guard: set only when something is really sent, else it would replace
+                        // the value the global relay set for the same message.
+                        lastMessage = dSender + msg;
+                        manager.SendMessageAsOther(dSender, msg, font, MySession.Static.Players.TryGetSteamId(member.PlayerId));
+                    }
+                }
+            }, "SEDB faction chat from Discord");
+        }
+
+        /// <summary>
+        /// Name shown in game for a Discord author: server name, nickname (UseNicks) or username.
+        /// </summary>
+        private static string GetDiscordSenderName(MessageCreateEventArgs e)
+        {
+            if (Plugin.Config.AsServer)
+                return Plugin.Config.ServerName;
+
+            if (Plugin.Config.UseNicks)
+            {
+                var user = e.Guild.GetMemberAsync(e.Author.Id).Result;
+                return string.IsNullOrWhiteSpace(user.Nickname) ? user.Username : user.Nickname;
+            }
+
+            return e.Author.Username;
+        }
+
+        /// <summary>
+        /// The configured font name if the game knows it, else "White" (a typo used to throw on every message).
+        /// </summary>
+        private static string ResolveFont(string configured)
+        {
+            return typeof(MyFontEnum).GetFields().Select(x => x.Name).FirstOrDefault(x => x.Equals(configured)) ?? "White";
         }
 
         private void SendCmdResponse(string response, DiscordChannel chann, DiscordColor color, string command)
         {
-            if (Plugin.Config.Embed) {
-                DiscordEmbed discordEmbed = new DiscordEmbedBuilder() {
+            DiscordMessage dms;
+            if (Plugin.Config.Embed)
+            {
+                DiscordEmbed discordEmbed = new DiscordEmbedBuilder
+                {
                     Description = response,
                     Color = color,
                     Title = string.IsNullOrEmpty(command) ? null : $"Command: {command}"
                 };
-                DiscordMessage dms = Discord.SendMessageAsync(chann, "", discordEmbed).Result;
+                dms = Discord.SendMessageAsync(chann, "", discordEmbed).Result;
+            }
+            else
+            {
+                // Command output can contain player or grid names; it must never ping anyone.
+                dms = SendWithAllowedMentions(chann, response, Mentions.None).Result;
+            }
 
-                botId = dms.Author.Id;
-                if (Plugin.Config.RemoveResponse > 0)
-                    Task.Delay(Plugin.Config.RemoveResponse * 1000).ContinueWith(t => dms?.DeleteAsync());
-            }
-            else {
-                DiscordMessage dms = Discord.SendMessageAsync(chann, response).Result;
-                botId = dms.Author.Id;
-                if (Plugin.Config.RemoveResponse > 0)
-                    Task.Delay(Plugin.Config.RemoveResponse * 1000).ContinueWith(t => dms?.DeleteAsync());
-            }
+            botId = dms.Author.Id;
+            if (Plugin.Config.RemoveResponse > 0)
+                Task.Delay(Plugin.Config.RemoveResponse * 1000).ContinueWith(t => dms.DeleteAsync());
         }
 
-        private string MentionNameToID(string msg, DiscordChannel chann)
+        /// <summary>
+        /// An entry in CommandPerms ("id:command" or "id:*") lets the author run the command when
+        /// its id is the author's user id or one of the author's role ids. One matching entry is enough.
+        /// </summary>
+        private bool HasCommandPermission(MessageCreateEventArgs e, string cmd)
+        {
+            var ids = new HashSet<string> { e.Author.Id.ToString() };
+
+            if (e.Guild != null)
+            {
+                try
+                {
+                    foreach (var role in e.Guild.GetMemberAsync(e.Author.Id).Result.Roles)
+                        ids.Add(role.Id.ToString());
+                }
+                catch (Exception ex)
+                {
+                    SEDiscordBridgePlugin.Log.Warn(ex, $"Could not read roles of {e.Author.Id}, checking user permissions only.");
+                }
+            }
+
+            foreach (var entry in Plugin.Config.CommandPerms)
+            {
+                var sep = entry.IndexOf(':');
+                if (sep <= 0)
+                    continue;
+
+                var id = entry.Substring(0, sep).Trim();
+                var allowedCmd = entry.Substring(sep + 1).Trim();
+
+                if (ids.Contains(id) && (allowedCmd == "*" || string.Equals(allowedCmd, cmd, StringComparison.OrdinalIgnoreCase)))
+                    return true;
+            }
+
+            return false;
+        }
+
+        /// <summary>
+        /// Sends a message that may ping only the listed mentions. An empty list pings nobody,
+        /// whatever the text contains (raw "@everyone", "&lt;@id&gt;", "&lt;@&amp;id&gt;").
+        /// </summary>
+        private static Task<DiscordMessage> SendWithAllowedMentions(DiscordChannel chann, string content, IEnumerable<IMention> allowedMentions)
+        {
+            return new DiscordMessageBuilder()
+                .WithContent(content)
+                .WithAllowedMentions(allowedMentions)
+                .SendAsync(chann);
+        }
+
+        /// <summary>
+        /// Inserts a zero-width space after every '@' so that untrusted text cannot form a mention.
+        /// </summary>
+        private static string BreakMentions(string text)
+        {
+            return text?.Replace("@", "@\u200B");
+        }
+
+        /// <summary>
+        /// Same comparison as the old string.Compare(a, b, true) == 0: culture-aware, case-insensitive.
+        /// </summary>
+        private static bool EqualsIgnoreCase(string a, string b)
+        {
+            return string.Equals(a, b, StringComparison.CurrentCultureIgnoreCase);
+        }
+
+        /// <summary>
+        /// Turns "@Name", "@Role" and ":emoji:" written in game into Discord mentions and emoji.
+        /// </summary>
+        /// <param name="allowedMentions">Receives the mentions this conversion created; only these may ping.</param>
+        private string MentionNameToID(string msg, DiscordChannel chann, ICollection<IMention> allowedMentions)
         {
             try
             {
@@ -474,48 +539,41 @@ namespace SEDiscordBridge
                         if (part.StartsWith("@"))
                         {
                             string name = Regex.Replace(part.Substring(1), @"[,#]", "");
-                            var roleDictionary = chann.Guild.Roles;
-                            dynamic roleToMention = null;
 
-                            foreach (var role in roleDictionary) {
-                                if (role.Value.Name == name)
-                                    roleToMention = role.Value;
-                            }
-
-                            if (roleToMention != null) {
-                                msg = msg.Replace(part, roleToMention.Mention);
-                                continue;
-                            }
-
-                            if (string.Compare(name, "everyone", true) == 0 && !Plugin.Config.MentEveryone)
+                            // With duplicate role names the last one wins, as before. The role is always shown
+                            // as a mention, but pings only when "Allow anyone to @mention this role" is on:
+                            // a bot with Mention Everyone could otherwise let any player ping e.g. Admin.
+                            var roleToMention = chann.Guild.Roles.Values.LastOrDefault(r => r.Name == name);
+                            if (roleToMention != null)
                             {
-                                msg = msg.Replace(part, part.Substring(1));
+                                msg = msg.Replace(part, roleToMention.Mention);
+                                if (roleToMention.IsMentionable)
+                                    allowedMentions.Add(new RoleMention(roleToMention.Id));
                                 continue;
                             }
 
-                            if (string.Compare(name, "here", true) == 0 && !Plugin.Config.MentEveryone) {
-                                msg = msg.Replace(part, part.Substring(1));
+                            if (EqualsIgnoreCase(name, "everyone") || EqualsIgnoreCase(name, "here"))
+                            {
+                                if (Plugin.Config.MentEveryone)
+                                    allowedMentions.Add(EveryoneMention.All);
+                                else
+                                    msg = msg.Replace(part, part.Substring(1));
                                 continue;
                             }
+
+                            if (!Plugin.Config.MentOthers)
+                                continue;
 
                             try
                             {
                                 var members = chann.Guild.GetAllMembersAsync().Result;
 
-                                if (!Plugin.Config.MentOthers)
-                                    continue;
-
-                                var memberByNickname = members.FirstOrDefault((u) => string.Compare(u.Nickname, name, true) == 0);
-                                if (memberByNickname != null)
+                                var member = members.FirstOrDefault(u => EqualsIgnoreCase(u.Nickname, name))
+                                    ?? members.FirstOrDefault(u => EqualsIgnoreCase(u.Username, name));
+                                if (member != null)
                                 {
-                                    msg = msg.Replace(part, $"<@{memberByNickname.Id}>");
-                                    continue;
-                                }
-
-                                var memberByUsername = members.FirstOrDefault((u) => string.Compare(u.Username, name, true) == 0);
-                                if (memberByUsername != null)
-                                {
-                                    msg = msg.Replace(part, $"<@{memberByUsername.Id}>");
+                                    msg = msg.Replace(part, $"<@{member.Id}>");
+                                    allowedMentions.Add(new UserMention(member.Id));
                                     continue;
                                 }
                             }
@@ -526,9 +584,12 @@ namespace SEDiscordBridge
                             }
                         }
 
-                        var emojis = chann.Guild.Emojis;
-                        if (part.StartsWith(":") && part.EndsWith(":") && emojis.Any(e => string.Compare(e.Value.GetDiscordName(), part, true) == 0))
-                            msg = msg.Replace(part, $"<{part}{emojis.Where(e => string.Compare(e.Value.GetDiscordName(), part, true) == 0).First().Key}>");
+                        if (part.StartsWith(":") && part.EndsWith(":"))
+                        {
+                            var emoji = chann.Guild.Emojis.FirstOrDefault(e => EqualsIgnoreCase(e.Value.GetDiscordName(), part));
+                            if (emoji.Value != null)
+                                msg = msg.Replace(part, $"<{part}{emoji.Key}>");
+                        }
                     }
                 }
             }
@@ -579,32 +640,30 @@ namespace SEDiscordBridge
                 if (Plugin.Config.StripGPS)
                     message = Regex.Replace(message, @"@\ ?[0-9E+.-]+,[0-9E+.-]+,[0-9E+.-]+", "", RegexOptions.Multiline);
 
-                const int chunkSize = 2000 - 1; // Remove 1 just ensure everything is ok
+                const int chunkSize = 2000 - 1; // Discord's 2000-character limit, minus one to be safe
 
-                if (message.Length <= chunkSize)
-                    SendCmdResponse(message, channel, DiscordColor.Green, null);
-                else
+                // Split at the last line break of each chunk; cut at the limit when there is none.
+                var index = 0;
+                while (index < message.Length)
                 {
-                    var index = 0;
-                    do
+                    if (message.Length - index <= chunkSize)
                     {
-                        SEDiscordBridgePlugin.Log.Debug($"while iteration index {index}");
+                        SendCmdResponse(message.Substring(index), channel, DiscordColor.Green, null);
+                        break;
+                    }
 
-                        /* if remaining part of message is small enough then just output it. */
-                        if (index + chunkSize >= message.Length)
-                        {
-                            SendCmdResponse(message.Substring(index), channel, DiscordColor.Green, null);
-                            break;
-                        }
-
-                        var chunk = message.Substring(index, chunkSize);
-                        var newLineIndex = chunk.LastIndexOf("\n");
-                        SEDiscordBridgePlugin.Log.Debug($"while iteration newLineIndex {newLineIndex}");
-
+                    var chunk = message.Substring(index, chunkSize);
+                    var newLineIndex = chunk.LastIndexOf('\n');
+                    if (newLineIndex <= 0)
+                    {
+                        SendCmdResponse(chunk, channel, DiscordColor.Green, null);
+                        index += chunkSize;
+                    }
+                    else
+                    {
                         SendCmdResponse(chunk.Substring(0, newLineIndex), channel, DiscordColor.Green, null);
                         index += newLineIndex + 1;
-
-                    } while (index < message.Length);
+                    }
                 }
             }
         }

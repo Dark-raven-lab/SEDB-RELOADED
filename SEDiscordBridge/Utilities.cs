@@ -1,12 +1,10 @@
 ﻿using NLog;
+using Sandbox.Game.World;
 using System.Collections.Generic;
 using System.Linq;
-using Torch.API;
-using System.Net.Http;
-using System.Web;
-using Sandbox.Game.World;
-using System.Threading.Tasks;
 using System.Reflection;
+using System.Web;
+using Torch.API;
 
 namespace SEDiscordBridge {
 
