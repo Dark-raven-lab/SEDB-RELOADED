@@ -94,6 +94,16 @@ namespace SEDiscordBridge
                 return Task.CompletedTask;
             };
 
+            // After a routine reconnect (Discord's OP7, close code 4000) DSharpPlus resumes the session
+            // and raises Resumed, not Ready. Without this, Ready stayed false: messages from the game
+            // were dropped and ~2 minutes later the status timer rebuilt the whole client.
+            Discord.Resumed += (c, e) =>
+            {
+                Ready = true;
+                SEDiscordBridgePlugin.Log.Info("Discord session resumed");
+                return Task.CompletedTask;
+            };
+
             return Task.CompletedTask;
         }
 
@@ -110,7 +120,7 @@ namespace SEDiscordBridge
         {
             Ready = false;
 
-            SEDiscordBridgePlugin.Log.Warn($"SocketClose Event: {e}");
+            SEDiscordBridgePlugin.Log.Warn($"Discord connection closed ({e.CloseCode}, '{e.CloseMessage}')");
 
             return Task.CompletedTask;
         }
@@ -260,8 +270,10 @@ namespace SEDiscordBridge
 
         private Task Discord_MessageCreated(DiscordClient discord, MessageCreateEventArgs e)
         {
-            // Other bots pass only with BotToGame, and never this bot itself.
-            if (e.Author.IsBot && (botId == e.Author.Id || !Plugin.Config.BotToGame))
+            // Other bots pass only with BotToGame, and never this bot itself. CurrentUser is known from
+            // the connection; botId is only set after the first send, so a new client echoed its first message.
+            var isOwnMessage = e.Author.Id == discord.CurrentUser?.Id || e.Author.Id == botId;
+            if (e.Author.IsBot && (isOwnMessage || !Plugin.Config.BotToGame))
                 return Task.CompletedTask;
 
             if (TryGetCommand(e, out var cmdArgs))
