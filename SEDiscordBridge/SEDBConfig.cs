@@ -53,6 +53,13 @@ namespace SEDiscordBridge
         private bool _serverToDiscord = false;
         public bool ServerToDiscord { get => _serverToDiscord; set => SetValue(ref _serverToDiscord, value); }
 
+        // Server/plugin messages in the global chat; empty = use Format. "-# " = Discord small grey text.
+        private string _serverFormat = "-# {p}: {msg}";
+        public string ServerFormat { get => _serverFormat; set => SetValue(ref _serverFormat, value); }
+
+        private bool _serverSilent = true;
+        public bool ServerSilent { get => _serverSilent; set => SetValue(ref _serverSilent, value); }
+
         private string _serverName = "Server";
         public string ServerName { get => _serverName; set => SetValue(ref _serverName, value); }
 

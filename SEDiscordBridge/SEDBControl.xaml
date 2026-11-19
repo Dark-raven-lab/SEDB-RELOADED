@@ -61,6 +61,11 @@
             <Label Content="Discord Messages Server Name"/>
         </StackPanel>
         <CheckBox Content="Server outputs to Discord" Margin="3" IsChecked="{Binding ServerToDiscord}" ToolTip="Send any in-game Server outputs to Discord?"/>
+        <StackPanel Orientation="Horizontal">
+            <TextBox Width="180" Text="{Binding ServerFormat}" ToolTip="Format for server and plugin messages from in-game -&gt; discord. You can use {p}, {msg}, and {ts}. Starting with '-# ' makes small grey text. Empty = use Chat Format" Margin="3" />
+            <Label Content="Server Messages Format In-Game -&gt; Discord"/>
+        </StackPanel>
+        <CheckBox Content="Send server messages silently" Margin="3" IsChecked="{Binding ServerSilent}" ToolTip="Server and plugin messages appear in Discord without a sound or push notification (like @silent)"/>
         <CheckBox Content="Receive Other BOT Messages" Margin="3" IsChecked="{Binding BotToGame}" ToolTip="Receive and send bot messages to in-game?"/>
         <CheckBox Content="Relay Good.bot Messages" Margin="3" IsChecked="{Binding GoodBotToDiscord}" ToolTip="If checked, Good.bot messages will apper on Discord Chat"/>
         <StackPanel Orientation="Horizontal">

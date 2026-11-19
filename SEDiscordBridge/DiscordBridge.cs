@@ -325,13 +325,26 @@ namespace SEDiscordBridge
             }
         }
 
-        public Task SendChatMessage(string user, string msg)
+        /// <summary>
+        /// Sends a global chat message to the chat channels. Messages without a player behind them
+        /// (server, other plugins) use ServerFormat when it is set and may be sent without a notification.
+        /// </summary>
+        public Task SendChatMessage(string user, string msg, bool fromServer = false)
         {
             if (lastMessage.Equals(user + msg) || !Ready)
                 return Task.CompletedTask;
 
+            var format = Plugin.Config.Format;
+            var silent = false;
+            if (fromServer)
+            {
+                if (!string.IsNullOrWhiteSpace(Plugin.Config.ServerFormat))
+                    format = Plugin.Config.ServerFormat;
+                silent = Plugin.Config.ServerSilent;
+            }
+
             foreach (var chanID in Plugin.Config.ChatChannelId.Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries))
-                SendGameMessageToChannel(chanID, user, msg, Plugin.Config.Format);
+                SendGameMessageToChannel(chanID, user, msg, format, silent);
 
             return Task.CompletedTask;
         }
@@ -351,7 +364,7 @@ namespace SEDiscordBridge
         /// and a failure is logged for that channel only, so the other channels still get the message.
         /// Rate limits need no retry here: DSharpPlus waits and requeues the request itself.
         /// </summary>
-        private void SendGameMessageToChannel(string channelId, string user, string text, string format)
+        private void SendGameMessageToChannel(string channelId, string user, string text, string format, bool silent = false)
         {
             var formatted = text;
             try
@@ -362,9 +375,14 @@ namespace SEDiscordBridge
                 formatted = MentionNameToID(text, chann, allowedMentions);
 
                 if (user != null)
-                    formatted = format.Replace("{msg}", formatted).Replace("{p}", user).Replace("{ts}", Timestamp());
+                {
+                    formatted = format.Replace("{msg}", formatted).Replace("{p}", user).Replace("{ts}", Timestamp()).Replace("/n", "\n");
+                    formatted = ExtendSubtextToAllLines(format, formatted);
+                }
+                else
+                    formatted = formatted.Replace("/n", "\n");
 
-                botId = SendWithAllowedMentions(chann, formatted.Replace("/n", "\n"), allowedMentions).Result.Author.Id;
+                botId = SendWithAllowedMentions(chann, formatted, allowedMentions, silent).Result.Author.Id;
             }
             catch (Exception e)
             {
@@ -397,7 +415,9 @@ namespace SEDiscordBridge
                         msg = msg.Replace("{p}", user).Replace("{ts}", Timestamp());
                     }
 
-                    botId = Discord.SendMessageAsync(chann, msg.Replace("/n", "\n")).Result.Author.Id;
+                    // Status messages are routine, so they never give a sound or push notification.
+                    // Mentions.All keeps the pings an admin wrote in the template (player names are broken above).
+                    botId = SendWithAllowedMentions(chann, msg.Replace("/n", "\n"), Mentions.All, silent: true).Result.Author.Id;
                 }
                 catch (Exception e)
                 {
@@ -675,12 +695,42 @@ namespace SEDiscordBridge
         /// Sends a message that may ping only the listed mentions. An empty list pings nobody,
         /// whatever the text contains (raw "@everyone", "&lt;@id&gt;", "&lt;@&amp;id&gt;").
         /// </summary>
-        private static Task<DiscordMessage> SendWithAllowedMentions(DiscordChannel chann, string content, IEnumerable<IMention> allowedMentions)
+        /// <param name="silent">Send like "@silent": the message shows up, but gives no sound or push notification.</param>
+        private static Task<DiscordMessage> SendWithAllowedMentions(DiscordChannel chann, string content, IEnumerable<IMention> allowedMentions, bool silent = false)
         {
-            return new DiscordMessageBuilder()
+            var builder = new DiscordMessageBuilder()
                 .WithContent(content)
-                .WithAllowedMentions(allowedMentions)
-                .SendAsync(chann);
+                .WithAllowedMentions(allowedMentions);
+            if (silent)
+                builder.SuppressNotifications();
+            return builder.SendAsync(chann);
+        }
+
+        private const string SubtextPrefix = "-# ";
+        private const int MaxMessageLength = 2000;
+
+        /// <summary>
+        /// Discord subtext ("-# ", small grey text) works per line and only at the line start. When a
+        /// format starts with it, leading spaces are dropped and every non-empty line of a multi-line
+        /// message gets the prefix too. The text is left as it is when it has a code block (a prefixed
+        /// ``` line no longer opens or closes the block) or when the prefixes would push it over
+        /// Discord's length limit.
+        /// </summary>
+        private static string ExtendSubtextToAllLines(string format, string text)
+        {
+            if (!format.TrimStart().StartsWith(SubtextPrefix, StringComparison.Ordinal) || text.Contains("```"))
+                return text;
+
+            var lines = text.Split('\n');
+            for (var i = 0; i < lines.Length; i++)
+            {
+                var line = lines[i].TrimStart();
+                if (line.Length > 0)
+                    lines[i] = line.StartsWith(SubtextPrefix, StringComparison.Ordinal) ? line : SubtextPrefix + line;
+            }
+
+            var result = string.Join("\n", lines);
+            return result.Length <= MaxMessageLength ? result : text;
         }
 
         /// <summary>

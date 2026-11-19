@@ -202,7 +202,7 @@ namespace SEDiscordBridge
                     if (DEBUG)
                         Log.Info($"Recieved messages with no SID {msg.Author} | {msg.Message} | {msg.Target}");
 
-                    await DDBridge.SendChatMessage(msg.Author, msg.Message);
+                    await DDBridge.SendChatMessage(msg.Author, msg.Message, fromServer: true);
                 }
             }
             catch (Exception e)
