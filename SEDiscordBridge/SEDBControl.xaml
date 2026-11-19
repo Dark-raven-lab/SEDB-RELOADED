@@ -63,6 +63,17 @@
         <CheckBox Content="Server outputs to Discord" Margin="3" IsChecked="{Binding ServerToDiscord}" ToolTip="Send any in-game Server outputs to Discord?"/>
         <CheckBox Content="Receive Other BOT Messages" Margin="3" IsChecked="{Binding BotToGame}" ToolTip="Receive and send bot messages to in-game?"/>
         <CheckBox Content="Relay Good.bot Messages" Margin="3" IsChecked="{Binding GoodBotToDiscord}" ToolTip="If checked, Good.bot messages will apper on Discord Chat"/>
+        <StackPanel Orientation="Horizontal">
+            <ComboBox Width="120" Margin="3" SelectedValuePath="Content" SelectedValue="{Binding DiscordLogLevel}" ToolTip="Lowest DSharpPlus log level written to the Torch log. Debug and Trace are for troubleshooting only. Applies after !sedb reload or a restart.">
+                <ComboBoxItem Content="Trace"/>
+                <ComboBoxItem Content="Debug"/>
+                <ComboBoxItem Content="Information"/>
+                <ComboBoxItem Content="Warning"/>
+                <ComboBoxItem Content="Error"/>
+                <ComboBoxItem Content="Critical"/>
+            </ComboBox>
+            <Label Content="Discord library log level"/>
+        </StackPanel>
 
         <Label Height="20">
             <LineBreak/>

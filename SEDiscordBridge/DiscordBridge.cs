@@ -72,6 +72,7 @@ namespace SEDiscordBridge
                     MessageCacheSize = 2048,
                     LargeThreshold = 250,
                     Intents = DiscordIntents.AllUnprivileged | DiscordIntents.MessageContents,
+                    LoggerFactory = new DSharpPlusLoggerFactory(ParseLogLevel(Plugin.Config.DiscordLogLevel)),
                 };
 
                 Discord = new DiscordClient(DiscordConfiguration);
@@ -105,6 +106,16 @@ namespace SEDiscordBridge
             };
 
             return Task.CompletedTask;
+        }
+
+        /// <summary>
+        /// DiscordLogLevel from the config; Information when it is empty or not a level name.
+        /// </summary>
+        private static Microsoft.Extensions.Logging.LogLevel ParseLogLevel(string value)
+        {
+            return Enum.TryParse(value, true, out Microsoft.Extensions.Logging.LogLevel level)
+                ? level
+                : Microsoft.Extensions.Logging.LogLevel.Information;
         }
 
         public void SendStatus(string status, UserStatus userStatus)
@@ -244,7 +255,9 @@ namespace SEDiscordBridge
                 }
                 catch (Exception e)
                 {
-                    SEDiscordBridgePlugin.Log.Error($"SendStatusMessage: {e.Message}");
+                    // .Result wraps the real error in an AggregateException ("One or more errors occurred").
+                    var error = (e as AggregateException)?.GetBaseException() ?? e;
+                    SEDiscordBridgePlugin.Log.Error($"SendStatusMessage: {error.GetType().Name}: {error.Message}");
                 }
             }
         }

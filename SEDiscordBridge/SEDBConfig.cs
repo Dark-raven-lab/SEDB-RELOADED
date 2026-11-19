@@ -136,5 +136,9 @@ namespace SEDiscordBridge
 
         private ObservableCollection<string> _cmdPerms = new ObservableCollection<string>();
         public ObservableCollection<string> CommandPerms { get => _cmdPerms; set => SetValue(ref _cmdPerms, value); }
+
+        // Lowest DSharpPlus log level written to the Torch log: Trace, Debug, Information, Warning, Error, Critical.
+        private string _discordLogLevel = "Information";
+        public string DiscordLogLevel { get => _discordLogLevel; set => SetValue(ref _discordLogLevel, value); }
     }
 }
