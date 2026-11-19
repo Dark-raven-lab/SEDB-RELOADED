@@ -7,12 +7,14 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Text.RegularExpressions;
+using System.Threading;
 using System.Threading.Tasks;
 using Torch.API.Managers;
 using Torch.API.Session;
 using Torch.Commands;
 using VRage.Game;
 using VRage.Game.ModAPI;
+using MsLogLevel = Microsoft.Extensions.Logging.LogLevel;
 
 namespace SEDiscordBridge
 {
@@ -25,6 +27,25 @@ namespace SEDiscordBridge
         public DiscordConfiguration DiscordConfiguration { get; set; }
         public bool Ready { get; set; } = false;
         public static DiscordClient Discord { get; set; }
+
+        // This bridge's own client. The static Discord points at the newest one, which after a
+        // watchdog rebuild is not this one, so stopping must not go through the static.
+        private DiscordClient _client;
+        private int _connectStarted;
+        private volatile bool _stopped;
+        private string _pendingStatusMessage;
+
+        /// <summary>Connect() was called, so the client is expected to be online.</summary>
+        public bool ConnectStarted => Volatile.Read(ref _connectStarted) != 0;
+
+        /// <summary>DSharpPlus gave up on a zombie connection; only a new client recovers.</summary>
+        public bool IsZombie { get; private set; }
+
+        /// <summary>Discord rejected the token; reconnecting is pointless until it is fixed.</summary>
+        public bool AuthFailed { get; private set; }
+
+        /// <summary>Gateway latency of this bridge's client, 0 until a heartbeat is acknowledged.</summary>
+        public int Ping => _client?.Ping ?? 0;
 
         public static int Cooldown;
         public static decimal Increment;
@@ -43,24 +64,124 @@ namespace SEDiscordBridge
             Increment = plugin.Config.SimCooldown / Increment;
             MinIncrement = 60 / (plugin.Config.StatusInterval / 1000);
             Locked = 0;
-            RegisterDiscord().ConfigureAwait(false).GetAwaiter().GetResult();
+            RegisterDiscord();
         }
 
+        /// <summary>
+        /// Disconnects and releases this bridge's client. Dispose disconnects synchronously, so it runs on
+        /// the thread pool: the caller may be the session or crash handler.
+        /// </summary>
         public void StopDiscord()
         {
-            DisconnectDiscord();
-        }
-
-        private void DisconnectDiscord()
-        {
+            _stopped = true;
             Ready = false;
-            Discord?.DisconnectAsync();
+
+            var client = _client;
+            if (client == null)
+                return;
+
+            // Detach at once: a new client may connect before this one is disposed, and both must not
+            // relay the same Discord message into the game.
+            client.MessageCreated -= Discord_MessageCreated;
+            client.SocketClosed -= Discord_SocketError;
+            client.Zombied -= Discord_Zombied;
+            client.Ready -= Discord_Ready;
+            client.Resumed -= Discord_Resumed;
+
+            Task.Run(() =>
+            {
+                try
+                {
+                    client.Dispose();
+                }
+                catch (Exception e)
+                {
+                    SEDiscordBridgePlugin.Log.Warn(e, "Error while closing the Discord client");
+                }
+            });
         }
 
-        private Task RegisterDiscord()
+        /// <summary>
+        /// Starts connecting once. DSharpPlus then reconnects by itself (AutoReconnect). Never "restart"
+        /// the connection with DisconnectAsync + ConnectAsync: DisconnectAsync turns AutoReconnect off
+        /// for the client's lifetime, which made every reconnect wait ~25 s for the status timer.
+        /// </summary>
+        public void Connect()
+        {
+            if (_client == null || Interlocked.Exchange(ref _connectStarted, 1) != 0)
+                return;
+
+            _client.ConnectAsync().ContinueWith(t =>
+            {
+                if (IsUnauthorized(t.Exception))
+                {
+                    AuthFailed = true;
+                    SEDiscordBridgePlugin.Log.Error("Discord rejected the bot token. The bridge will not reconnect until the token is fixed and the bridge is reloaded (!sedb reload).");
+                    return;
+                }
+
+                SEDiscordBridgePlugin.Log.Error(t.Exception?.GetBaseException(), "Could not connect to Discord");
+            }, TaskContinuationOptions.OnlyOnFaulted);
+        }
+
+        /// <summary>
+        /// True when an UnauthorizedException is anywhere in the chain. DSharpPlus wraps it in a plain
+        /// Exception("Authentication failed..."), so GetBaseException() stops at the wrapper.
+        /// </summary>
+        private static bool IsUnauthorized(Exception e)
+        {
+            for (var x = e; x != null; x = x.InnerException)
+            {
+                if (x is DSharpPlus.Exceptions.UnauthorizedException)
+                    return true;
+                if (x is AggregateException aggregate && aggregate.InnerExceptions.Count > 1)
+                    return aggregate.InnerExceptions.Any(IsUnauthorized);
+            }
+            return false;
+        }
+
+        /// <summary>
+        /// Sends a server status message (e.g. "Started") now, or as soon as the bot is connected:
+        /// without PreLoad the bot only starts connecting when the session is loaded.
+        /// </summary>
+        public void SendStatusMessageWhenReady(string msg)
+        {
+            if (string.IsNullOrEmpty(msg))
+                return;
+
+            if (Ready)
+            {
+                // SendStatusMessage waits on REST calls; the caller may be the session thread.
+                Task.Run(() => SendStatusMessage(null, msg));
+                return;
+            }
+
+            Volatile.Write(ref _pendingStatusMessage, msg);
+
+            // Ready may have come between the check above and the write.
+            if (Ready)
+                SendPendingStatusMessage();
+        }
+
+        /// <summary>
+        /// Removes and returns the status message still waiting for Ready, so a rebuilt client can send it.
+        /// </summary>
+        public string TakePendingStatusMessage()
+        {
+            return Interlocked.Exchange(ref _pendingStatusMessage, null);
+        }
+
+        private void SendPendingStatusMessage()
+        {
+            var msg = TakePendingStatusMessage();
+            if (msg != null)
+                Task.Run(() => SendStatusMessage(null, msg));
+        }
+
+        private void RegisterDiscord()
         {
             if (string.IsNullOrEmpty(Plugin.Config.BotToken))
-                return Task.CompletedTask;
+                return;
 
             try
             {
@@ -75,47 +196,37 @@ namespace SEDiscordBridge
                     LoggerFactory = new DSharpPlusLoggerFactory(ParseLogLevel(Plugin.Config.DiscordLogLevel)),
                 };
 
-                Discord = new DiscordClient(DiscordConfiguration);
+                _client = new DiscordClient(DiscordConfiguration);
+                Discord = _client;
             }
-            catch (Exception) { }
-
-            if (!Plugin.Config.UseStatus)
+            catch (Exception e)
             {
-                Discord.DisconnectAsync();
-                Discord.ConnectAsync();
+                SEDiscordBridgePlugin.Log.Error(e, "Could not create the Discord client");
+                return;
             }
 
-            Discord.MessageCreated += Discord_MessageCreated;
-            Discord.SocketClosed += Discord_SocketError;
-            Discord.Zombied += Discord_Zombied;
+            _client.MessageCreated += Discord_MessageCreated;
+            _client.SocketClosed += Discord_SocketError;
+            _client.Zombied += Discord_Zombied;
+            _client.Ready += Discord_Ready;
+            _client.Resumed += Discord_Resumed;
 
-            Discord.Ready += (c, e) =>
-            {
-                Ready = true;
-                return Task.CompletedTask;
-            };
-
-            // After a routine reconnect (Discord's OP7, close code 4000) DSharpPlus resumes the session
-            // and raises Resumed, not Ready. Without this, Ready stayed false: messages from the game
-            // were dropped and ~2 minutes later the status timer rebuilt the whole client.
-            Discord.Resumed += (c, e) =>
-            {
-                Ready = true;
-                SEDiscordBridgePlugin.Log.Info("Discord session resumed");
-                return Task.CompletedTask;
-            };
-
-            return Task.CompletedTask;
+            // The connection starts in Connect(), called when the session is loaded or with PreLoad.
         }
 
         /// <summary>
-        /// DiscordLogLevel from the config; Information when it is empty or not a level name.
+        /// DiscordLogLevel from the config. Only level names count (Trace ... Critical); "None", numbers,
+        /// empty or unknown text give Information, so a typo cannot switch the library's logs off.
         /// </summary>
-        private static Microsoft.Extensions.Logging.LogLevel ParseLogLevel(string value)
+        private static MsLogLevel ParseLogLevel(string value)
         {
-            return Enum.TryParse(value, true, out Microsoft.Extensions.Logging.LogLevel level)
-                ? level
-                : Microsoft.Extensions.Logging.LogLevel.Information;
+            foreach (MsLogLevel level in Enum.GetValues(typeof(MsLogLevel)))
+            {
+                if (level != MsLogLevel.None && string.Equals(level.ToString(), value?.Trim(), StringComparison.OrdinalIgnoreCase))
+                    return level;
+            }
+
+            return MsLogLevel.Information;
         }
 
         public void SendStatus(string status, UserStatus userStatus)
@@ -125,6 +236,28 @@ namespace SEDiscordBridge
                 game.Name = status;
                 Discord.UpdateStatusAsync(game, userStatus);
             }
+        }
+
+        private Task Discord_Ready(DiscordClient discord, ReadyEventArgs e)
+        {
+            OnOnline("Discord connected");
+            return Task.CompletedTask;
+        }
+
+        // After a routine reconnect (Discord's OP7, close code 4000) DSharpPlus resumes the session
+        // and raises Resumed, not Ready. Without this, Ready stayed false: messages from the game
+        // were dropped and ~2 minutes later the status timer rebuilt the whole client.
+        private Task Discord_Resumed(DiscordClient discord, ReadyEventArgs e)
+        {
+            OnOnline("Discord session resumed");
+            return Task.CompletedTask;
+        }
+
+        private void OnOnline(string logMessage)
+        {
+            Ready = true;
+            SEDiscordBridgePlugin.Log.Info(logMessage);
+            SendPendingStatusMessage();
         }
 
         private Task Discord_SocketError(DiscordClient discord, SocketCloseEventArgs e)
@@ -138,7 +271,19 @@ namespace SEDiscordBridge
 
         private Task Discord_Zombied(DiscordClient discord, ZombiedEventArgs e)
         {
-            Discord.ReconnectAsync();
+            // While guilds are still downloading DSharpPlus only warns and keeps the connection open.
+            if (!e.GuildDownloadCompleted)
+            {
+                SEDiscordBridgePlugin.Log.Warn($"Discord missed {e.Failures} heartbeat acknowledgements during the guild download; the connection is kept");
+                return Task.CompletedTask;
+            }
+
+            // ReconnectAsync() did nothing useful here: it closes with 4002, and DSharpPlus closes with 4001
+            // right after this event; it auto-reconnects only below 4001. The watchdog in the plugin's timer
+            // sees IsZombie and rebuilds the client on its next tick.
+            Ready = false;
+            IsZombie = true;
+            SEDiscordBridgePlugin.Log.Warn($"Discord connection is a zombie ({e.Failures} heartbeats not acknowledged); the client will be recreated");
 
             return Task.CompletedTask;
         }
@@ -196,8 +341,9 @@ namespace SEDiscordBridge
             if (!Ready)
                 return;
 
-            foreach (var chId in Plugin.Config.FactionChannels.Where(c => c.Split(':')[0].Equals(facName)))
-                SendGameMessageToChannel(chId.Split(':')[1], user, msg, Plugin.Config.FacFormat);
+            // Entries are "Faction:channelId"; one without ':' is skipped instead of breaking the others.
+            foreach (var entry in Plugin.Config.FactionChannels.Select(c => c.Split(':')).Where(p => p.Length > 1 && p[0].Equals(facName)))
+                SendGameMessageToChannel(entry[1], user, msg, Plugin.Config.FacFormat);
         }
 
         /// <summary>
@@ -283,6 +429,10 @@ namespace SEDiscordBridge
 
         private Task Discord_MessageCreated(DiscordClient discord, MessageCreateEventArgs e)
         {
+            // An event already in flight when this bridge was stopped must not reach the game.
+            if (_stopped)
+                return Task.CompletedTask;
+
             // Other bots pass only with BotToGame, and never this bot itself. CurrentUser is known from
             // the connection; botId is only set after the first send, so a new client echoed its first message.
             var isOwnMessage = e.Author.Id == discord.CurrentUser?.Id || e.Author.Id == botId;
@@ -316,12 +466,13 @@ namespace SEDiscordBridge
             if (string.IsNullOrEmpty(commandChannels) || !commandChannels.Contains(e.Channel.Id.ToString()))
                 return false;
 
-            // Several prefixes may be configured, separated by spaces; the last matching one wins.
+            // Several prefixes may be configured, separated by spaces; the longest matching one wins,
+            // so "!!help" with prefixes "!! !" is "help", not "!help".
             string matchedPrefix = null;
             // RemoveEmptyEntries: a double or trailing space must not create an empty prefix that matches everything.
             foreach (var prefix in Plugin.Config.CommandPrefix.Split((char[])null, StringSplitOptions.RemoveEmptyEntries))
             {
-                if (e.Message.Content.StartsWith(prefix))
+                if (e.Message.Content.StartsWith(prefix) && (matchedPrefix == null || prefix.Length > matchedPrefix.Length))
                     matchedPrefix = prefix;
             }
 

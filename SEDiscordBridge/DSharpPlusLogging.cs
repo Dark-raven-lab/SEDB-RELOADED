@@ -60,14 +60,15 @@ namespace SEDiscordBridge
             if (!string.IsNullOrEmpty(eventId.Name))
                 message = $"[{eventId.Name}] {message}";
 
-            NLogger.Log(ToNLogLevel(logLevel, ref message), exception, message);
+            NLogger.Log(ToNLogLevel(logLevel, eventId, ref message), exception, message);
         }
 
         /// <summary>
         /// Torch writes only Info and above to Torch-*.log, so Debug and Trace are written as Info with
-        /// their level in the text. DSharpPlus logs a routine reconnect as Critical; it becomes Warn.
+        /// their level in the text. DSharpPlus logs a routine reconnect ("Connection terminated ...,
+        /// reconnecting", event ConnectionClose) as Critical; that one becomes Warn, other Criticals Error.
         /// </summary>
-        private static NLogLevel ToNLogLevel(MsLogLevel level, ref string message)
+        private static NLogLevel ToNLogLevel(MsLogLevel level, EventId eventId, ref string message)
         {
             switch (level)
             {
@@ -83,7 +84,7 @@ namespace SEDiscordBridge
                     return NLogLevel.Error;
                 default:
                     message = $"[{level}] {message}";
-                    return NLogLevel.Warn;
+                    return eventId.Name == "ConnectionClose" ? NLogLevel.Warn : NLogLevel.Error;
             }
         }
 

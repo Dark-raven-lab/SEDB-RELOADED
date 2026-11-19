@@ -10,6 +10,7 @@ using System.IO;
 using System.Linq;
 using System.Reflection;
 using System.Text.RegularExpressions;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Timers;
 using System.Windows.Controls;
@@ -52,6 +53,9 @@ namespace SEDiscordBridge
         private readonly HashSet<ulong> _connecting = new HashSet<ulong>();
 
         private static readonly Regex UptimeRegex = new Regex(@"{uptime@(.*?)}");
+
+        // Guards creating, replacing and dropping DDBridge (load/unload vs. the timer's watchdog).
+        private readonly object _bridgeLock = new object();
 
         public static readonly Logger Log = LogManager.GetCurrentClassLogger();
         public static SEDiscordBridgePlugin Static { get; private set; }
@@ -215,7 +219,8 @@ namespace SEDiscordBridge
             {
                 case TorchSessionState.Loaded:
                     LoadSEDB();
-                    DDBridge?.SendStatusMessage(null, Config.Started);
+                    // Without PreLoad the bot only starts connecting now; the message waits for Ready.
+                    DDBridge?.SendStatusMessageWhenReady(Config.Started);
                     break;
 
                 case TorchSessionState.Unloading:
@@ -232,12 +237,17 @@ namespace SEDiscordBridge
 
         public void UnloadSEDB()
         {
-            if (DDBridge != null)
+            // Under the same lock as the watchdog's rebuild, so a tick that is already running cannot
+            // bring a bridge back after this point.
+            lock (_bridgeLock)
             {
-                Log.Info("Unloading Discord Bridge!");
-                DDBridge.StopDiscord();
-                DDBridge = null;
-                Log.Info("Discord Bridge Unloaded!");
+                if (DDBridge != null)
+                {
+                    Log.Info("Unloading Discord Bridge!");
+                    DDBridge.StopDiscord();
+                    DDBridge = null;
+                    Log.Info("Discord Bridge Unloaded!");
+                }
             }
             DetachSessionHandlers();
         }
@@ -287,8 +297,11 @@ namespace SEDiscordBridge
 
         public void LoadSEDB()
         {
-            if (DDBridge == null)
-                DDBridge = new DiscordBridge(this);
+            lock (_bridgeLock)
+            {
+                if (DDBridge == null)
+                    DDBridge = new DiscordBridge(this);
+            }
 
             if (Config.LoadRanks)
                 ReflectEssentials();
@@ -331,11 +344,15 @@ namespace SEDiscordBridge
             Log.Info("Discord Bridge loaded!");
         }
 
+        /// <summary>
+        /// Runs once the session is loaded, or at plugin load with PreLoad ("Load Bot before server start"):
+        /// connects the bot and starts the timer. The timer always runs for the reconnect watchdog;
+        /// the bot status and the sim-speed warning in it only with UseStatus.
+        /// </summary>
         private void InitPost()
         {
-            // The timer updates the bot status (and reconnects the bot).
-            if (Config.UseStatus)
-                StartTimer();
+            DDBridge?.Connect();
+            StartTimer();
         }
 
         public void StartTimer()
@@ -358,52 +375,46 @@ namespace SEDiscordBridge
             }
         }
 
-        // Timer_Elapsed state: sim-speed warning tick counter, uptime start, reconnect tick counter.
+        // Timer_Elapsed state: sim-speed warning tick counter, uptime start, watchdog timestamps.
         private int i = 0;
         private DateTime timerStart = new DateTime(0);
-        private int TickRetry = 0;
+        private DateTime? _offlineSince;
+        private DateTime? _zeroPingSince;
+        private int _tickRunning = 0;
+
+        // Watchdog limits in time, not timer ticks: StatusInterval is a status setting and may be large.
+        private static readonly TimeSpan OfflineLimit = TimeSpan.FromMinutes(2);
+        private static readonly TimeSpan ZeroPingLimit = TimeSpan.FromSeconds(15);
 
         private void Timer_Elapsed(object sender, ElapsedEventArgs e)
         {
-            if (!Config.Enabled || DDBridge == null) return;
-
-            if (DDBridge.Ready)
-                TickRetry = 0;
-
-            if (!DDBridge.Ready)
-            {
-                if (TickRetry == 5)
-                {
-                    DiscordBridge.Discord.DisconnectAsync();
-                    DiscordBridge.Discord.ConnectAsync();
-                }
-                else
-                {
-                    if (TickRetry > 24)
-                    {
-                        DDBridge.Ready = false;
-                        TickRetry = 0;
-                        DiscordBridge.Discord.DisconnectAsync();
-                        DiscordBridge.Discord.Dispose();
-                        DDBridge = new DiscordBridge(this);
-                        return;
-                    }
-                }
-
-                TickRetry++;
-            }
-            else if (DiscordBridge.Discord.Ping == 0)
-            {
-                DDBridge.Ready = false;
-                TickRetry = 0;
-                DiscordBridge.Discord.DisconnectAsync();
-                DiscordBridge.Discord.Dispose();
-                DDBridge = new DiscordBridge(this);
+            // System.Timers.Timer starts a new tick even if the previous one is still running.
+            if (Interlocked.Exchange(ref _tickRunning, 1) != 0)
                 return;
+
+            try
+            {
+                OnTimerTick(e);
             }
+            finally
+            {
+                Volatile.Write(ref _tickRunning, 0);
+            }
+        }
+
+        private void OnTimerTick(ElapsedEventArgs e)
+        {
+            var bridge = DDBridge;
+            if (!Config.Enabled || bridge == null) return;
+
+            if (CheckDiscordConnection(bridge))
+                return;
+
+            if (!Config.UseStatus)
+                return;
 
             if (Torch.CurrentSession == null || torchServer.SimulationRatio <= 0f)
-                DDBridge.SendStatus(Config.StatusPre, UserStatus.DoNotDisturb);
+                bridge.SendStatus(Config.StatusPre, UserStatus.DoNotDisturb);
             else
             {
                 if (timerStart.Ticks == 0) timerStart = e.SignalTime;
@@ -423,7 +434,7 @@ namespace SEDiscordBridge
                     .Replace("{mp}", MySession.Static.MaxPlayers.ToString())
                     .Replace("{mc}", MySession.Static.Mods.Count.ToString())
                     .Replace("{ss}", torchServer.SimulationRatio.ToString("0.00"));
-                DDBridge.SendStatus(status, playersCount > 0 ? UserStatus.Online : UserStatus.Idle);
+                bridge.SendStatus(status, playersCount > 0 ? UserStatus.Online : UserStatus.Idle);
 
                 if (Config.SimPing)
                 {
@@ -432,7 +443,7 @@ namespace SEDiscordBridge
                         //condition
                         if (i == DiscordBridge.MinIncrement && DiscordBridge.Locked != 1 && playersCount > 0)
                         {
-                            Task.Run(() => DDBridge.SendSimMessage(Config.SimMessage));
+                            Task.Run(() => bridge.SendSimMessage(Config.SimMessage));
                             i = 0;
                             DiscordBridge.Locked = 1;
                             DiscordBridge.FirstWarning = 1;
@@ -442,7 +453,7 @@ namespace SEDiscordBridge
 
                         if (DiscordBridge.FirstWarning == 1 && DiscordBridge.CooldownNeutral.ToString("00") == "60" && playersCount > 0)
                         {
-                            Task.Run(() => DDBridge.SendSimMessage(Config.SimMessage));
+                            Task.Run(() => bridge.SendSimMessage(Config.SimMessage));
                             Log.Warn("Simulation warning sent!");
                             DiscordBridge.CooldownNeutral = 0;
                             i = 0;
@@ -461,6 +472,73 @@ namespace SEDiscordBridge
                     }
                 }
             }
+        }
+
+        /// <summary>
+        /// Watchdog, last resort only: DSharpPlus reconnects by itself, but not after a zombie connection
+        /// (it closes with 4001 and stops). The client is rebuilt right after a zombie, after 2 minutes
+        /// offline, or after 15 seconds connected with no heartbeat acknowledged (ping 0).
+        /// Returns true when the client was rebuilt.
+        /// </summary>
+        private bool CheckDiscordConnection(DiscordBridge bridge)
+        {
+            // Not connecting yet (session not loaded and no PreLoad), or a bad token: nothing to watch.
+            if (!bridge.ConnectStarted || bridge.AuthFailed)
+                return false;
+
+            if (bridge.IsZombie)
+                return RecreateDiscordClient(bridge, "the connection is a zombie");
+
+            var now = DateTime.UtcNow;
+
+            if (!bridge.Ready)
+            {
+                _zeroPingSince = null;
+                _offlineSince ??= now;
+                var offline = now - _offlineSince.Value;
+                if (offline >= OfflineLimit)
+                    return RecreateDiscordClient(bridge, $"not connected for {offline.TotalSeconds:0} s");
+                return false;
+            }
+
+            _offlineSince = null;
+
+            // DSharpPlus sends the first heartbeat on connect, so ping 0 right after Ready is only the moment
+            // before its acknowledgement; ping 0 that lasts means heartbeats are not answered.
+            if (bridge.Ping == 0)
+            {
+                _zeroPingSince ??= now;
+                if (now - _zeroPingSince.Value >= ZeroPingLimit)
+                    return RecreateDiscordClient(bridge, "no heartbeat acknowledged (ping 0)");
+            }
+            else
+                _zeroPingSince = null;
+
+            return false;
+        }
+
+        private bool RecreateDiscordClient(DiscordBridge oldBridge, string reason)
+        {
+            lock (_bridgeLock)
+            {
+                // The session may have been unloaded, or the bridge replaced, since this tick read it.
+                if (DDBridge != oldBridge)
+                    return false;
+
+                Log.Warn($"Recreating the Discord client: {reason}");
+                _offlineSince = null;
+                _zeroPingSince = null;
+
+                // A status message still waiting for Ready (e.g. "Started") moves to the new client.
+                var pendingStatus = oldBridge.TakePendingStatusMessage();
+
+                oldBridge.StopDiscord();
+                var bridge = new DiscordBridge(this);
+                DDBridge = bridge;
+                bridge.Connect();
+                bridge.SendStatusMessageWhenReady(pendingStatus);
+            }
+            return true;
         }
 
         private void Multibase_PlayerLeft(IPlayer obj)
