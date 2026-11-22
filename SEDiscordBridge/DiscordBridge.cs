@@ -4,8 +4,10 @@ using DSharpPlus.EventArgs;
 using Sandbox.Game.Multiplayer;
 using Sandbox.Game.World;
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
+using System.Net.Http;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
@@ -257,6 +259,10 @@ namespace SEDiscordBridge
         {
             Ready = true;
             SEDiscordBridgePlugin.Log.Info(logMessage);
+
+            // Status messages that waited for the connection go first, then the pending "Started".
+            if (HasQueuedStatusMessages)
+                Task.Run(() => FlushStatusMessages(wait: true));
             SendPendingStatusMessage();
         }
 
@@ -392,40 +398,155 @@ namespace SEDiscordBridge
             }
         }
 
+        /// <summary>
+        /// Sends a status message. It goes through a queue: a message that cannot be sent because the
+        /// connection is down or the request failed on the network waits there and is sent, in order,
+        /// once the connection is back. Returns after this message was sent or queued.
+        /// </summary>
         public void SendStatusMessage(string user, string msg, Torch.API.IPlayer obj = null)
         {
-            if (Ready && Plugin.Config.StatusChannelId.Length > 0)
+            if (_client == null || _stopped || Plugin.Config.StatusChannelId.Length == 0 || string.IsNullOrEmpty(msg))
+                return;
+
+            if (user != null)
             {
-                try
+                if (user.StartsWith("ID:"))
+                    return;
+
+                // The player name is untrusted: "@everyone" or "<@&role>" in a name must not ping.
+                // The admin-written template keeps its mentions.
+                user = BreakMentions(user);
+
+                if (obj != null && Plugin.Config.DisplaySteamId)
+                    user = $"{user} ({obj.SteamId})";
+
+                // {ts} is the time of the event, also when the message is sent later.
+                msg = msg.Replace("{p}", user).Replace("{ts}", Timestamp());
+            }
+
+            EnqueueStatusMessage(msg.Replace("/n", "\n"));
+            FlushStatusMessages(wait: true);
+        }
+
+        /// <summary>A status message waiting to be sent, with the time it was created.</summary>
+        private sealed class QueuedStatusMessage
+        {
+            public readonly DateTime CreatedUtc = DateTime.UtcNow;
+            public readonly string Text;
+
+            public QueuedStatusMessage(string text)
+            {
+                Text = text;
+            }
+        }
+
+        // Static: messages queued by a bridge that the watchdog replaced are sent by the new one.
+        private static readonly ConcurrentQueue<QueuedStatusMessage> StatusQueue = new ConcurrentQueue<QueuedStatusMessage>();
+        private static readonly object StatusSendLock = new object();
+        private const int MaxQueuedStatusMessages = 50;
+        private static readonly TimeSpan MaxStatusMessageAge = TimeSpan.FromMinutes(5);
+        private static readonly TimeSpan StatusSendWait = TimeSpan.FromSeconds(30);
+
+        public static bool HasQueuedStatusMessages => !StatusQueue.IsEmpty;
+
+        private static void EnqueueStatusMessage(string text)
+        {
+            StatusQueue.Enqueue(new QueuedStatusMessage(text));
+
+            var dropped = 0;
+            while (StatusQueue.Count > MaxQueuedStatusMessages && StatusQueue.TryDequeue(out _))
+                dropped++;
+            if (dropped > 0)
+                SEDiscordBridgePlugin.Log.Warn($"Status message queue is full; dropped the {dropped} oldest message(s)");
+        }
+
+        /// <summary>
+        /// Sends the queued status messages in order while connected. Stops at the first network error
+        /// and leaves that message first in the queue; the next reconnect or timer tick tries again.
+        /// With wait, waits up to 30 s for a flush that is already running (the "Stopped" message is
+        /// sent right before the client is closed); without, returns at once if one is running.
+        /// </summary>
+        public void FlushStatusMessages(bool wait)
+        {
+            if (StatusQueue.IsEmpty)
+                return;
+
+            var lockTaken = false;
+            try
+            {
+                if (wait)
+                    Monitor.TryEnter(StatusSendLock, StatusSendWait, ref lockTaken);
+                else
+                    Monitor.TryEnter(StatusSendLock, ref lockTaken);
+                if (!lockTaken)
+                    return;
+
+                var expired = 0;
+                while (Ready && !_stopped && StatusQueue.TryPeek(out var item))
                 {
-                    DiscordChannel chann = Discord.GetChannelAsync(ulong.Parse(Plugin.Config.StatusChannelId)).Result;
-
-                    if (user != null)
+                    if (DateTime.UtcNow - item.CreatedUtc > MaxStatusMessageAge)
                     {
-                        if (user.StartsWith("ID:"))
-                            return;
-
-                        // The player name is untrusted: "@everyone" or "<@&role>" in a name must not ping.
-                        // The admin-written template keeps its mentions.
-                        user = BreakMentions(user);
-
-                        if (obj != null && Plugin.Config.DisplaySteamId)
-                            user = $"{user} ({obj.SteamId})";
-
-                        msg = msg.Replace("{p}", user).Replace("{ts}", Timestamp());
+                        StatusQueue.TryDequeue(out _);
+                        expired++;
+                        continue;
                     }
 
-                    // Status messages are routine, so they never give a sound or push notification.
-                    // Mentions.All keeps the pings an admin wrote in the template (player names are broken above).
-                    botId = SendWithAllowedMentions(chann, msg.Replace("/n", "\n"), Mentions.All, silent: true).Result.Author.Id;
+                    if (!TrySendStatusMessage(item.Text))
+                        break;
+
+                    StatusQueue.TryDequeue(out _);
                 }
-                catch (Exception e)
-                {
-                    // .Result wraps the real error in an AggregateException ("One or more errors occurred").
-                    var error = (e as AggregateException)?.GetBaseException() ?? e;
-                    SEDiscordBridgePlugin.Log.Error($"SendStatusMessage: {error.GetType().Name}: {error.Message}");
-                }
+
+                if (expired > 0)
+                    SEDiscordBridgePlugin.Log.Warn($"Dropped {expired} status message(s) older than {MaxStatusMessageAge.TotalMinutes:0} min that could not be sent");
             }
+            finally
+            {
+                if (lockTaken)
+                    Monitor.Exit(StatusSendLock);
+            }
+        }
+
+        /// <summary>
+        /// Sends one status message. Returns false when it should be retried later (network error,
+        /// timeout, Discord server error); true when it was sent or failed for good (logged and dropped).
+        /// </summary>
+        private bool TrySendStatusMessage(string text)
+        {
+            try
+            {
+                DiscordChannel chann = _client.GetChannelAsync(ulong.Parse(Plugin.Config.StatusChannelId)).Result;
+
+                // Status messages are routine, so they never give a sound or push notification.
+                // Mentions.All keeps the pings an admin wrote in the template (player names are broken).
+                botId = SendWithAllowedMentions(chann, text, Mentions.All, silent: true).Result.Author.Id;
+                return true;
+            }
+            catch (Exception e)
+            {
+                // .Result wraps the real error in an AggregateException ("One or more errors occurred").
+                var error = (e as AggregateException)?.GetBaseException() ?? e;
+                if (IsTransientError(error))
+                {
+                    SEDiscordBridgePlugin.Log.Warn($"Status message not sent ({error.GetType().Name}); it will be sent when the connection is back");
+                    return false;
+                }
+
+                SEDiscordBridgePlugin.Log.Error($"SendStatusMessage: {error.GetType().Name}: {error.Message}");
+                return true;
+            }
+        }
+
+        /// <summary>Errors that pass when the network or Discord recovers; a retry may succeed.</summary>
+        private static bool IsTransientError(Exception e)
+        {
+            return e is OperationCanceledException // HttpClient timeout (TaskCanceledException)
+                || e is HttpRequestException
+                || e is System.Net.WebException
+                || e is System.Net.Sockets.SocketException
+                || e is System.IO.IOException
+                || e is DSharpPlus.Exceptions.ServerErrorException
+                || e is DSharpPlus.Exceptions.RateLimitException;
         }
 
         /// <summary>

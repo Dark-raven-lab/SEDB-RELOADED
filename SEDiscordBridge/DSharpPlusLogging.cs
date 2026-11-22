@@ -57,10 +57,33 @@ namespace SEDiscordBridge
                 return;
 
             var message = formatter(state, exception);
+
+            if (IsRoutineWarning(logLevel, eventId, message))
+            {
+                logLevel = MsLogLevel.Debug;
+                if (!IsEnabled(logLevel))
+                    return;
+            }
+
             if (!string.IsNullOrEmpty(eventId.Name))
                 message = $"[{eventId.Name}] {message}";
 
             NLogger.Log(ToNLogLevel(logLevel, eventId, ref message), exception, message);
+        }
+
+        /// <summary>
+        /// Warnings that are routine and come in floods, so they are logged as Debug:
+        /// "Pre-emptive ratelimit triggered" (DSharpPlus waits before a request on its own; one burst of
+        /// messages gave 1359 lines in a minute) and "Unknown event" (gateway events this DSharpPlus
+        /// version does not know, e.g. GUILD_AUDIT_LOG_ENTRY_CREATE).
+        /// </summary>
+        private static bool IsRoutineWarning(MsLogLevel level, EventId eventId, string message)
+        {
+            if (level != MsLogLevel.Warning)
+                return false;
+
+            return eventId.Name == "RatelimitPreemptive"
+                || (eventId.Name == "WebSocketReceive" && message.StartsWith("Unknown event", StringComparison.Ordinal));
         }
 
         /// <summary>
