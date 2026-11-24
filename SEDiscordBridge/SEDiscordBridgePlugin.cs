@@ -151,18 +151,31 @@ namespace SEDiscordBridge
 
                 await Task.Delay(1000);
 
-                List<PendingChatMessage> batch;
-                lock (_uniqueMessages)
+                // The batch is taken only after the previous one was sent (it may still be sending when
+                // Discord is slow), so a later message can never overtake an earlier one. Messages are
+                // sent in order, one after another, outside the list lock: sending waits on Discord.
+                await _sendToDiscordLock.WaitAsync();
+                try
                 {
-                    batch = new List<PendingChatMessage>(_uniqueMessages);
-                    _uniqueMessages.Clear();
-                }
+                    List<PendingChatMessage> batch;
+                    lock (_uniqueMessages)
+                    {
+                        batch = new List<PendingChatMessage>(_uniqueMessages);
+                        _uniqueMessages.Clear();
+                    }
 
-                // In order, one after another, outside the lock: sending waits on Discord.
-                foreach (var pending in batch)
-                    await SendToDiscord(pending);
+                    foreach (var pending in batch)
+                        await SendToDiscord(pending);
+                }
+                finally
+                {
+                    _sendToDiscordLock.Release();
+                }
             });
         }
+
+        // One batch of game chat messages at a time goes to Discord, so batches keep their order.
+        private readonly SemaphoreSlim _sendToDiscordLock = new SemaphoreSlim(1, 1);
 
         private async Task SendToDiscord(PendingChatMessage pending)
         {
