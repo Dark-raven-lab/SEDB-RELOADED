@@ -332,35 +332,57 @@ namespace SEDiscordBridge
             return Task.CompletedTask;
         }
 
-        public static async void SendDiscordMessageStatic(string message) {
+        /// <summary>
+        /// For other plugins: sends a message to the first chat channel, or the status channel without one.
+        /// Returns at once; an error is logged.
+        /// </summary>
+        public static void SendDiscordMessageStatic(string message) {
 
-            string channelToPostIn = Plugin.Config.ChatChannelId;
-            if (channelToPostIn == string.Empty) {
+            string channelToPostIn = Plugin.Config.ChatChannelId.Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries).FirstOrDefault();
+            if (string.IsNullOrEmpty(channelToPostIn)) {
                 channelToPostIn = Plugin.Config.StatusChannelId;
             }
 
-            if(channelToPostIn == string.Empty) {
+            if (string.IsNullOrEmpty(channelToPostIn)) {
                 SEDiscordBridgePlugin.Log.Error("StatusChannelID or ChatChannelID MUST have a value. Cannot use SendDiscordMessageStatic.");
                 return;
             }
 
-            await Discord.SendMessageAsync(Discord.GetChannelAsync(ulong.Parse(channelToPostIn)).Result, message);
+            SendDiscordMessageStatic(message, channelToPostIn);
         }
 
-        public static async void SendDiscordMessageStatic(string message, string channelID) {
-            await Discord.SendMessageAsync(Discord.GetChannelAsync(ulong.Parse(channelID)).Result, message);
+        /// <summary>For other plugins: sends a message to a channel. Returns at once; an error is logged.</summary>
+        public static void SendDiscordMessageStatic(string message, string channelID) {
+            var client = Discord;
+            if (client == null)
+                return;
+
+            _ = SendToChannelAsync(client, channelID, message);
         }
 
-        public void SendSimMessage(string msg)
+        private static async Task SendToChannelAsync(DiscordClient client, string channelId, string message)
+        {
+            try
+            {
+                var chann = await client.GetChannelAsync(ulong.Parse(channelId)).ConfigureAwait(false);
+                await client.SendMessageAsync(chann, message).ConfigureAwait(false);
+            }
+            catch (Exception e)
+            {
+                SEDiscordBridgePlugin.Log.Error(e, $"SendDiscordMessageStatic: could not send to channel {channelId}");
+            }
+        }
+
+        public async Task SendSimMessage(string msg)
         {
             try
             {
                 if (Ready && Plugin.Config.SimChannel.Length > 0)
                 {
-                    DiscordChannel chann = Discord.GetChannelAsync(ulong.Parse(Plugin.Config.SimChannel)).Result;
+                    DiscordChannel chann = await _client.GetChannelAsync(ulong.Parse(Plugin.Config.SimChannel)).ConfigureAwait(false);
                     // Admin-written text: its mentions (default "@here") ping as before.
                     msg = Plugin.Config.SimMessage.Replace("{ts}", Timestamp());
-                    botId = Discord.SendMessageAsync(chann, msg.Replace("/n", "\n")).Result.Author.Id;
+                    botId = (await _client.SendMessageAsync(chann, msg.Replace("/n", "\n")).ConfigureAwait(false)).Author.Id;
                 }
             }
             catch (Exception e)
@@ -373,10 +395,10 @@ namespace SEDiscordBridge
         /// Sends a global chat message to the chat channels. Messages without a player behind them
         /// (server, other plugins) use ServerFormat when it is set and may be sent without a notification.
         /// </summary>
-        public Task SendChatMessage(string user, string msg, bool fromServer = false)
+        public async Task SendChatMessage(string user, string msg, bool fromServer = false)
         {
             if (lastMessage.Equals(user + msg) || !Ready)
-                return Task.CompletedTask;
+                return;
 
             var format = Plugin.Config.Format;
             var silent = false;
@@ -388,19 +410,17 @@ namespace SEDiscordBridge
             }
 
             foreach (var chanID in Plugin.Config.ChatChannelId.Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries))
-                SendGameMessageToChannel(chanID, user, msg, format, silent);
-
-            return Task.CompletedTask;
+                await SendGameMessageToChannel(chanID, user, msg, format, silent).ConfigureAwait(false);
         }
 
-        public void SendFacChatMessage(string user, string msg, string facName)
+        public async Task SendFacChatMessage(string user, string msg, string facName)
         {
             if (!Ready)
                 return;
 
             // Entries are "Faction:channelId"; one without ':' is skipped instead of breaking the others.
-            foreach (var entry in Plugin.Config.FactionChannels.Select(c => c.Split(':')).Where(p => p.Length > 1 && p[0].Equals(facName)))
-                SendGameMessageToChannel(entry[1], user, msg, Plugin.Config.FacFormat);
+            foreach (var entry in Plugin.Config.FactionChannels.Select(c => c.Split(':')).Where(p => p.Length > 1 && p[0].Equals(facName)).ToList())
+                await SendGameMessageToChannel(entry[1], user, msg, Plugin.Config.FacFormat).ConfigureAwait(false);
         }
 
         /// <summary>
@@ -408,15 +428,15 @@ namespace SEDiscordBridge
         /// and a failure is logged for that channel only, so the other channels still get the message.
         /// Rate limits need no retry here: DSharpPlus waits and requeues the request itself.
         /// </summary>
-        private void SendGameMessageToChannel(string channelId, string user, string text, string format, bool silent = false)
+        private async Task SendGameMessageToChannel(string channelId, string user, string text, string format, bool silent = false)
         {
             var formatted = text;
             try
             {
-                DiscordChannel chann = Discord.GetChannelAsync(ulong.Parse(channelId)).Result;
+                DiscordChannel chann = await _client.GetChannelAsync(ulong.Parse(channelId)).ConfigureAwait(false);
 
                 var allowedMentions = new List<IMention>();
-                formatted = MentionNameToID(text, chann, allowedMentions);
+                formatted = await MentionNameToID(text, chann, allowedMentions).ConfigureAwait(false);
 
                 if (user != null)
                 {
@@ -426,13 +446,11 @@ namespace SEDiscordBridge
                 else
                     formatted = formatted.Replace("/n", "\n");
 
-                botId = SendWithAllowedMentions(chann, formatted, allowedMentions, silent).Result.Author.Id;
+                botId = (await SendWithAllowedMentions(chann, formatted, allowedMentions, silent).ConfigureAwait(false)).Author.Id;
             }
             catch (Exception e)
             {
-                // .Result wraps the real error (NotFound, RequestSize, HTTP) in an AggregateException.
-                var error = (e as AggregateException)?.GetBaseException() ?? e;
-                SEDiscordBridgePlugin.Log.Error(error, $"Could not send chat message to Discord channel {channelId}: {formatted}");
+                SEDiscordBridgePlugin.Log.Error(e, $"Could not send chat message to Discord channel {channelId}: {formatted}");
             }
         }
 
@@ -548,6 +566,8 @@ namespace SEDiscordBridge
         /// <summary>
         /// Sends one status message. Returns false when it should be retried later (network error,
         /// timeout, Discord server error); true when it was sent or failed for good (logged and dropped).
+        /// Blocking on purpose: it runs under StatusSendLock (a Monitor, which cannot span an await) on a
+        /// thread pool thread, and "Stopped" must be sent before the caller closes the client.
         /// </summary>
         private bool TrySendStatusMessage(string text)
         {
@@ -595,31 +615,50 @@ namespace SEDiscordBridge
             return TimeZone.CurrentTimeZone.ToLocalTime(DateTime.Now).ToString();
         }
 
-        private Task Discord_MessageCreated(DiscordClient discord, MessageCreateEventArgs e)
+        // One Discord message at a time goes to the game, so messages keep their order while names load.
+        private readonly SemaphoreSlim _relayLock = new SemaphoreSlim(1, 1);
+
+        /// <summary>
+        /// DSharpPlus runs this handler on its gateway receive loop up to the first await, so nothing
+        /// here may block: REST calls are awaited and commands run on the thread pool.
+        /// </summary>
+        private async Task Discord_MessageCreated(DiscordClient discord, MessageCreateEventArgs e)
         {
             // An event already in flight when this bridge was stopped must not reach the game.
             if (_stopped)
-                return Task.CompletedTask;
+                return;
 
             // Other bots pass only with BotToGame, and never this bot itself. CurrentUser is known from
             // the connection; botId is only set after the first send, so a new client echoed its first message.
             var isOwnMessage = e.Author.Id == discord.CurrentUser?.Id || e.Author.Id == botId;
             if (e.Author.IsBot && (isOwnMessage || !Plugin.Config.BotToGame))
-                return Task.CompletedTask;
+                return;
 
             if (TryGetCommand(e, out var cmdArgs))
             {
-                ExecuteDiscordCommand(e, cmdArgs);
-                return Task.CompletedTask;
+                // Waits for the game thread; commands do not need the order of chat messages.
+                _ = Task.Run(() => ExecuteDiscordCommand(e, cmdArgs));
+                return;
             }
 
-            // Discord REST calls (names, mentions) stay on this Discord thread; only the chat send
-            // and the faction/player lookups run on the game thread.
-            if (Plugin.Config.ChatChannelId.Contains(e.Channel.Id.ToString()))
-                RelayToGlobalChat(e);
+            await _relayLock.WaitAsync().ConfigureAwait(false);
+            try
+            {
+                // Discord REST calls (names, mentions) stay off the game thread; only the chat send
+                // and the faction/player lookups run on it.
+                if (Plugin.Config.ChatChannelId.Contains(e.Channel.Id.ToString()))
+                    await RelayToGlobalChat(e).ConfigureAwait(false);
 
-            RelayToFactionChat(e);
-            return Task.CompletedTask;
+                await RelayToFactionChat(e).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                SEDiscordBridgePlugin.Log.Error(ex, "Could not relay a Discord message to the game");
+            }
+            finally
+            {
+                _relayLock.Release();
+            }
         }
 
         /// <summary>
@@ -651,19 +690,31 @@ namespace SEDiscordBridge
             return true;
         }
 
-        private void ExecuteDiscordCommand(MessageCreateEventArgs e, string cmdArgs)
+        private async Task ExecuteDiscordCommand(MessageCreateEventArgs e, string cmdArgs)
+        {
+            try
+            {
+                await ExecuteDiscordCommandCore(e, cmdArgs).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                SEDiscordBridgePlugin.Log.Error(ex, $"Discord command '{cmdArgs}' failed");
+            }
+        }
+
+        private async Task ExecuteDiscordCommandCore(MessageCreateEventArgs e, string cmdArgs)
         {
             var cmd = cmdArgs.Split(' ')[0];
 
-            if (Plugin.Config.CommandPerms.Count > 0 && !HasCommandPermission(e, cmd))
+            if (Plugin.Config.CommandPerms.Count > 0 && !await HasCommandPermission(e, cmd).ConfigureAwait(false))
             {
-                SendCmdResponse($"No permission for command: {cmd}", e.Channel, DiscordColor.Red, cmd);
+                await SendCmdResponse($"No permission for command: {cmd}", e.Channel, DiscordColor.Red, cmd).ConfigureAwait(false);
                 return;
             }
 
             if (Plugin.Torch.CurrentSession?.State != TorchSessionState.Loaded)
             {
-                SendCmdResponse("Error: Server is not running.", e.Channel, DiscordColor.Red, cmd);
+                await SendCmdResponse("Error: Server is not running.", e.Channel, DiscordColor.Red, cmd).ConfigureAwait(false);
                 return;
             }
 
@@ -671,7 +722,7 @@ namespace SEDiscordBridge
             var command = manager.Commands.GetCommand(cmdArgs, out string argText);
             if (command == null)
             {
-                SendCmdResponse($"Command not found: {cmdArgs}", e.Channel, DiscordColor.Red, cmd);
+                await SendCmdResponse($"Command not found: {cmdArgs}", e.Channel, DiscordColor.Red, cmd).ConfigureAwait(false);
                 return;
             }
 
@@ -684,22 +735,23 @@ namespace SEDiscordBridge
             };
             context.OnResponse += OnCommandResponse;
 
+            // Blocks this thread pool thread, not Discord's receive loop.
             var invokeSuccess = false;
             Plugin.Torch.InvokeBlocking(() => invokeSuccess = command.TryInvoke(context));
             SEDiscordBridgePlugin.Log.Debug($"invokeSuccess {invokeSuccess}");
             if (!invokeSuccess)
-                SendCmdResponse($"Error executing command: {cmdArgs}", e.Channel, DiscordColor.Red, cmd);
+                await SendCmdResponse($"Error executing command: {cmdArgs}", e.Channel, DiscordColor.Red, cmd).ConfigureAwait(false);
 
             SEDiscordBridgePlugin.Log.Info($"Server ran command '{cmdArgs}'");
         }
 
-        private void RelayToGlobalChat(MessageCreateEventArgs e)
+        private async Task RelayToGlobalChat(MessageCreateEventArgs e)
         {
-            var msg = GetGameText(e.Message);
+            var msg = await GetGameText(e.Message).ConfigureAwait(false);
             if (msg.Length == 0)
                 return;
 
-            var dSender = Plugin.Config.Format2.Replace("{p}", GetDiscordSenderName(e));
+            var dSender = Plugin.Config.Format2.Replace("{p}", await GetDiscordSenderName(e).ConfigureAwait(false));
             var font = ResolveFont(Plugin.Config.GlobalColor);
             lastMessage = dSender + msg;
 
@@ -711,7 +763,7 @@ namespace SEDiscordBridge
         /// <summary>
         /// Sends the message to the online members of every faction bound to this channel ("Faction:channelId").
         /// </summary>
-        private void RelayToFactionChat(MessageCreateEventArgs e)
+        private async Task RelayToFactionChat(MessageCreateEventArgs e)
         {
             var factionNames = Plugin.Config.FactionChannels
                 .Select(c => c.Split(':'))
@@ -722,11 +774,11 @@ namespace SEDiscordBridge
             if (factionNames.Count == 0)
                 return;
 
-            var msg = GetGameText(e.Message);
+            var msg = await GetGameText(e.Message).ConfigureAwait(false);
             if (msg.Length == 0)
                 return;
 
-            var dSender = Plugin.Config.FacFormat2.Replace("{p}", GetDiscordSenderName(e));
+            var dSender = Plugin.Config.FacFormat2.Replace("{p}", await GetDiscordSenderName(e).ConfigureAwait(false));
             var font = ResolveFont(Plugin.Config.FacColor);
 
             SEDiscordBridgePlugin.RunOnGameThread(() =>
@@ -764,11 +816,11 @@ namespace SEDiscordBridge
         /// attachment and sticker, which the game cannot show ("[картинка]", "[файл: name]",
         /// "[стикер: name]"). Empty when there is nothing to show (e.g. a bot's embed only).
         /// </summary>
-        private string GetGameText(DiscordMessage message)
+        private async Task<string> GetGameText(DiscordMessage message)
         {
             var parts = new List<string>();
 
-            var text = MentionIDToName(message)?.Trim();
+            var text = (await MentionIDToName(message).ConfigureAwait(false))?.Trim();
             if (!string.IsNullOrEmpty(text))
                 parts.Add(text);
 
@@ -794,14 +846,15 @@ namespace SEDiscordBridge
         /// <summary>
         /// Name shown in game for a Discord author: server name, nickname (UseNicks) or username.
         /// </summary>
-        private static string GetDiscordSenderName(MessageCreateEventArgs e)
+        private static async Task<string> GetDiscordSenderName(MessageCreateEventArgs e)
         {
             if (Plugin.Config.AsServer)
                 return Plugin.Config.ServerName;
 
             if (Plugin.Config.UseNicks)
             {
-                var user = e.Guild.GetMemberAsync(e.Author.Id).Result;
+                // In a server channel the author comes with its member data; fetched only when it does not.
+                var user = e.Author as DiscordMember ?? await e.Guild.GetMemberAsync(e.Author.Id).ConfigureAwait(false);
                 return string.IsNullOrWhiteSpace(user.Nickname) ? user.Username : user.Nickname;
             }
 
@@ -816,7 +869,7 @@ namespace SEDiscordBridge
             return typeof(MyFontEnum).GetFields().Select(x => x.Name).FirstOrDefault(x => x.Equals(configured)) ?? "White";
         }
 
-        private void SendCmdResponse(string response, DiscordChannel chann, DiscordColor color, string command)
+        private async Task SendCmdResponse(string response, DiscordChannel chann, DiscordColor color, string command)
         {
             DiscordMessage dms;
             if (Plugin.Config.Embed)
@@ -827,24 +880,38 @@ namespace SEDiscordBridge
                     Color = color,
                     Title = string.IsNullOrEmpty(command) ? null : $"Command: {command}"
                 };
-                dms = Discord.SendMessageAsync(chann, "", discordEmbed).Result;
+                dms = await _client.SendMessageAsync(chann, "", discordEmbed).ConfigureAwait(false);
             }
             else
             {
                 // Command output can contain player or grid names; it must never ping anyone.
-                dms = SendWithAllowedMentions(chann, response, Mentions.None).Result;
+                dms = await SendWithAllowedMentions(chann, response, Mentions.None).ConfigureAwait(false);
             }
 
             botId = dms.Author.Id;
             if (Plugin.Config.RemoveResponse > 0)
-                Task.Delay(Plugin.Config.RemoveResponse * 1000).ContinueWith(t => dms.DeleteAsync());
+                _ = DeleteLater(dms, TimeSpan.FromSeconds(Plugin.Config.RemoveResponse));
+        }
+
+        private static async Task DeleteLater(DiscordMessage message, TimeSpan delay)
+        {
+            try
+            {
+                await Task.Delay(delay).ConfigureAwait(false);
+                await message.DeleteAsync().ConfigureAwait(false);
+            }
+            catch (Exception e)
+            {
+                // Already deleted by someone, or the connection is down.
+                SEDiscordBridgePlugin.Log.Debug(e, "Could not delete a command response");
+            }
         }
 
         /// <summary>
         /// An entry in CommandPerms ("id:command" or "id:*") lets the author run the command when
         /// its id is the author's user id or one of the author's role ids. One matching entry is enough.
         /// </summary>
-        private bool HasCommandPermission(MessageCreateEventArgs e, string cmd)
+        private static async Task<bool> HasCommandPermission(MessageCreateEventArgs e, string cmd)
         {
             var ids = new HashSet<string> { e.Author.Id.ToString() };
 
@@ -852,7 +919,8 @@ namespace SEDiscordBridge
             {
                 try
                 {
-                    foreach (var role in e.Guild.GetMemberAsync(e.Author.Id).Result.Roles)
+                    var member = e.Author as DiscordMember ?? await e.Guild.GetMemberAsync(e.Author.Id).ConfigureAwait(false);
+                    foreach (var role in member.Roles)
                         ids.Add(role.Id.ToString());
                 }
                 catch (Exception ex)
@@ -939,7 +1007,7 @@ namespace SEDiscordBridge
         /// Turns "@Name", "@Role" and ":emoji:" written in game into Discord mentions and emoji.
         /// </summary>
         /// <param name="allowedMentions">Receives the mentions this conversion created; only these may ping.</param>
-        private string MentionNameToID(string msg, DiscordChannel chann, ICollection<IMention> allowedMentions)
+        private static async Task<string> MentionNameToID(string msg, DiscordChannel chann, ICollection<IMention> allowedMentions)
         {
             try
             {
@@ -978,7 +1046,7 @@ namespace SEDiscordBridge
 
                             try
                             {
-                                var members = chann.Guild.GetAllMembersAsync().Result;
+                                var members = await chann.Guild.GetAllMembersAsync().ConfigureAwait(false);
 
                                 var member = members.FirstOrDefault(u => EqualsIgnoreCase(u.Nickname, name))
                                     ?? members.FirstOrDefault(u => EqualsIgnoreCase(u.Username, name));
@@ -1023,51 +1091,62 @@ namespace SEDiscordBridge
         /// custom emoji ":name:", timestamps the server's local time. Names come from the message and
         /// the cache; a member is fetched only for a nickname the cache does not have. Unknown ids stay as they are.
         /// </summary>
-        private string MentionIDToName(DiscordMessage ddMsg)
+        private static async Task<string> MentionIDToName(DiscordMessage ddMsg)
         {
             var msg = ddMsg.Content;
             if (string.IsNullOrEmpty(msg) || msg.IndexOf('<') < 0)
                 return msg;
 
+            // Resolved first (a nickname may need a REST call), then replaced in one pass.
             var guild = ddMsg.Channel?.Guild;
-            return DiscordMarkupRegex.Replace(msg, m =>
+            var replacements = new Dictionary<string, string>();
+            foreach (Match m in DiscordMarkupRegex.Matches(msg))
             {
-                try
-                {
-                    if (m.Groups["emoji"].Success)
-                        return $":{m.Groups["emoji"].Value}:";
+                if (!replacements.ContainsKey(m.Value))
+                    replacements[m.Value] = await ResolveMarkup(ddMsg, guild, m).ConfigureAwait(false);
+            }
 
-                    if (m.Groups["time"].Success)
-                        return DateTimeOffset.FromUnixTimeSeconds(long.Parse(m.Groups["time"].Value)).LocalDateTime.ToString("dd.MM.yyyy HH:mm");
+            return DiscordMarkupRegex.Replace(msg, m => replacements[m.Value]);
+        }
 
-                    var id = ulong.Parse(m.Groups["id"].Value);
-                    switch (m.Groups["kind"].Value)
-                    {
-                        case "@&":
-                            var role = guild?.GetRole(id);
-                            return role != null ? "@" + role.Name : m.Value;
-                        case "#":
-                            var channel = guild?.GetChannel(id);
-                            return channel != null ? "#" + channel.Name : m.Value;
-                        default:
-                            var name = GetMentionedUserName(ddMsg, guild, id);
-                            return name != null ? "@" + name : m.Value;
-                    }
-                }
-                catch (Exception e)
+        /// <summary>Game text for one piece of Discord markup; the markup itself when it cannot be resolved.</summary>
+        private static async Task<string> ResolveMarkup(DiscordMessage ddMsg, DiscordGuild guild, Match m)
+        {
+            try
+            {
+                if (m.Groups["emoji"].Success)
+                    return $":{m.Groups["emoji"].Value}:";
+
+                if (m.Groups["time"].Success)
+                    return DateTimeOffset.FromUnixTimeSeconds(long.Parse(m.Groups["time"].Value)).LocalDateTime.ToString("dd.MM.yyyy HH:mm");
+
+                var id = ulong.Parse(m.Groups["id"].Value);
+                switch (m.Groups["kind"].Value)
                 {
-                    // A deleted user or role, an id out of range: the markup stays, the message still goes.
-                    SEDiscordBridgePlugin.Log.Debug(e, $"Could not resolve {m.Value}");
-                    return m.Value;
+                    case "@&":
+                        var role = guild?.GetRole(id);
+                        return role != null ? "@" + role.Name : m.Value;
+                    case "#":
+                        var channel = guild?.GetChannel(id);
+                        return channel != null ? "#" + channel.Name : m.Value;
+                    default:
+                        var name = await GetMentionedUserName(ddMsg, guild, id).ConfigureAwait(false);
+                        return name != null ? "@" + name : m.Value;
                 }
-            });
+            }
+            catch (Exception e)
+            {
+                // A deleted user or role, an id out of range: the markup stays, the message still goes.
+                SEDiscordBridgePlugin.Log.Debug(e, $"Could not resolve {m.Value}");
+                return m.Value;
+            }
         }
 
         /// <summary>
         /// Name of a mentioned user, by the same rule as the sender's name: with UseNicks the server
         /// nickname, else (or without one) the username. Null when the user is unknown.
         /// </summary>
-        private static string GetMentionedUserName(DiscordMessage ddMsg, DiscordGuild guild, ulong id)
+        private static async Task<string> GetMentionedUserName(DiscordMessage ddMsg, DiscordGuild guild, ulong id)
         {
             DiscordMember member = null;
             if (guild != null && guild.Members.TryGetValue(id, out var cached))
@@ -1080,7 +1159,7 @@ namespace SEDiscordBridge
             {
                 try
                 {
-                    member = guild.GetMemberAsync(id).Result;
+                    member = await guild.GetMemberAsync(id).ConfigureAwait(false);
                 }
                 catch (Exception e) when (user != null)
                 {
@@ -1095,7 +1174,36 @@ namespace SEDiscordBridge
             return (member ?? user)?.Username;
         }
 
+        // Responses of commands go out one batch at a time, in order.
+        private readonly SemaphoreSlim _commandOutputLock = new SemaphoreSlim(1, 1);
+
+        /// <summary>
+        /// Raised by SEDBCommandHandler on a thread pool thread with a batch of command output;
+        /// returns at once, the sending is awaited in SendCommandOutput.
+        /// </summary>
         private void OnCommandResponse(DiscordChannel channel, string message, string sender = "Server", string font = "White")
+        {
+            _ = SendCommandOutput(channel, message);
+        }
+
+        private async Task SendCommandOutput(DiscordChannel channel, string message)
+        {
+            await _commandOutputLock.WaitAsync().ConfigureAwait(false);
+            try
+            {
+                await SendCommandOutputCore(channel, message).ConfigureAwait(false);
+            }
+            catch (Exception e)
+            {
+                SEDiscordBridgePlugin.Log.Error(e, "Could not send the command response to Discord");
+            }
+            finally
+            {
+                _commandOutputLock.Release();
+            }
+        }
+
+        private async Task SendCommandOutputCore(DiscordChannel channel, string message)
         {
             SEDiscordBridgePlugin.Log.Debug($"response length {message.Length}");
             if (message.Length > 0)
@@ -1114,7 +1222,7 @@ namespace SEDiscordBridge
                 {
                     if (message.Length - index <= chunkSize)
                     {
-                        SendCmdResponse(message.Substring(index), channel, DiscordColor.Green, null);
+                        await SendCmdResponse(message.Substring(index), channel, DiscordColor.Green, null).ConfigureAwait(false);
                         break;
                     }
 
@@ -1122,12 +1230,12 @@ namespace SEDiscordBridge
                     var newLineIndex = chunk.LastIndexOf('\n');
                     if (newLineIndex <= 0)
                     {
-                        SendCmdResponse(chunk, channel, DiscordColor.Green, null);
+                        await SendCmdResponse(chunk, channel, DiscordColor.Green, null).ConfigureAwait(false);
                         index += chunkSize;
                     }
                     else
                     {
-                        SendCmdResponse(chunk.Substring(0, newLineIndex), channel, DiscordColor.Green, null);
+                        await SendCmdResponse(chunk.Substring(0, newLineIndex), channel, DiscordColor.Green, null).ConfigureAwait(false);
                         index += newLineIndex + 1;
                     }
                 }

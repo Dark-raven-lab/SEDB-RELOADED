@@ -151,20 +151,26 @@ namespace SEDiscordBridge
 
                 await Task.Delay(1000);
 
+                List<PendingChatMessage> batch;
                 lock (_uniqueMessages)
                 {
-                    _uniqueMessages.ForEach(SendAsync);
+                    batch = new List<PendingChatMessage>(_uniqueMessages);
                     _uniqueMessages.Clear();
                 }
+
+                // In order, one after another, outside the lock: sending waits on Discord.
+                foreach (var pending in batch)
+                    await SendToDiscord(pending);
             });
         }
 
-        private async void SendAsync(PendingChatMessage pending)
+        private async Task SendToDiscord(PendingChatMessage pending)
         {
             var msg = pending.Msg;
             try
             {
-                if (!Config.Enabled) return;
+                var bridge = DDBridge;
+                if (!Config.Enabled || bridge == null) return;
 
                 if (!Config.GoodBotToDiscord && msg.Author == "Good.bot")
                     return;
@@ -175,23 +181,23 @@ namespace SEDiscordBridge
                     {
                         case ChatChannel.Global:
                         case ChatChannel.GlobalScripted:
-                            await DDBridge.SendChatMessage(msg.Author, msg.Message);
+                            await bridge.SendChatMessage(msg.Author, msg.Message);
                             break;
                         case ChatChannel.Faction:
                             // Real Steam ids start with 7; others are not players.
                             if (msg.AuthorSteamId.ToString().StartsWith("7") && pending.FactionName != null)
-                                DDBridge.SendFacChatMessage(msg.Author, msg.Message, pending.FactionName);
+                                await bridge.SendFacChatMessage(msg.Author, msg.Message, pending.FactionName);
                             break;
                     }
                 }
                 else if (Config.ServerToDiscord && msg.Channel == ChatChannel.Global && !msg.Message.StartsWith(Config.CommandPrefix) && msg.Target == 0)
                 {
-                    await DDBridge.SendChatMessage(msg.Author, msg.Message, fromServer: true);
+                    await bridge.SendChatMessage(msg.Author, msg.Message, fromServer: true);
                 }
             }
             catch (Exception e)
             {
-                Log.Fatal(e);
+                Log.Error(e, "Could not send a chat message to Discord");
             }
         }
 
