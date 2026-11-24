@@ -23,7 +23,6 @@ namespace SEDiscordBridge
     public partial class DiscordBridge
     {
         private static SEDiscordBridgePlugin Plugin;
-        private readonly DiscordActivity game = new DiscordActivity();
         private string lastMessage = "";
         private ulong botId = 0;
         public DiscordConfiguration DiscordConfiguration { get; set; }
@@ -231,13 +230,50 @@ namespace SEDiscordBridge
             return MsLogLevel.Information;
         }
 
+        // Presence last sent to Discord; null after (re)connecting, so the next call sends it again.
+        private string _lastStatusText;
+        private UserStatus _lastUserStatus;
+        private DateTime _lastStatusSentUtc;
+        private readonly object _statusLock = new object();
+
+        // Discord drops presence updates sent too often; the status timer ticks every StatusInterval (5 s).
+        private static readonly TimeSpan MinStatusUpdateInterval = TimeSpan.FromSeconds(15);
+
+        /// <summary>
+        /// Sets the bot's presence. Sent only when it changed: a new online state at once, a new text
+        /// (sim speed, uptime) at most every 15 s. Sentis patches this method (adds {cpu}); keep its
+        /// name, the "status" parameter and no overloads.
+        /// </summary>
         public void SendStatus(string status, UserStatus userStatus)
         {
-            if (Ready && status?.Length > 0)
+            var client = _client;
+            if (!Ready || client == null || string.IsNullOrEmpty(status))
+                return;
+
+            var now = DateTime.UtcNow;
+            lock (_statusLock)
             {
-                game.Name = status;
-                Discord.UpdateStatusAsync(game, userStatus);
+                var userStatusChanged = _lastStatusText == null || userStatus != _lastUserStatus;
+                if (!userStatusChanged && (status == _lastStatusText || now - _lastStatusSentUtc < MinStatusUpdateInterval))
+                    return;
+
+                _lastStatusText = status;
+                _lastUserStatus = userStatus;
+                _lastStatusSentUtc = now;
             }
+
+            client.UpdateStatusAsync(new DiscordActivity(status, ActivityType.Playing), userStatus).ContinueWith(t =>
+            {
+                // Not sent: forget it, so the next tick sends it again.
+                ResetSentStatus();
+                SEDiscordBridgePlugin.Log.Debug(t.Exception?.GetBaseException(), "Could not update the bot status");
+            }, TaskContinuationOptions.OnlyOnFaulted);
+        }
+
+        private void ResetSentStatus()
+        {
+            lock (_statusLock)
+                _lastStatusText = null;
         }
 
         private Task Discord_Ready(DiscordClient discord, ReadyEventArgs e)
@@ -257,6 +293,8 @@ namespace SEDiscordBridge
 
         private void OnOnline(string logMessage)
         {
+            // A new gateway session starts without the presence; the next timer tick sets it again.
+            ResetSentStatus();
             Ready = true;
             SEDiscordBridgePlugin.Log.Info(logMessage);
 
