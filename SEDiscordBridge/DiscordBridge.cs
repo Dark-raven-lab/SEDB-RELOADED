@@ -668,8 +668,11 @@ namespace SEDiscordBridge
 
         private void RelayToGlobalChat(MessageCreateEventArgs e)
         {
+            var msg = GetGameText(e.Message);
+            if (msg.Length == 0)
+                return;
+
             var dSender = Plugin.Config.Format2.Replace("{p}", GetDiscordSenderName(e));
-            var msg = MentionIDToName(e.Message);
             var font = ResolveFont(Plugin.Config.GlobalColor);
             lastMessage = dSender + msg;
 
@@ -692,8 +695,11 @@ namespace SEDiscordBridge
             if (factionNames.Count == 0)
                 return;
 
+            var msg = GetGameText(e.Message);
+            if (msg.Length == 0)
+                return;
+
             var dSender = Plugin.Config.FacFormat2.Replace("{p}", GetDiscordSenderName(e));
-            var msg = MentionIDToName(e.Message);
             var font = ResolveFont(Plugin.Config.FacColor);
 
             SEDiscordBridgePlugin.RunOnGameThread(() =>
@@ -724,6 +730,38 @@ namespace SEDiscordBridge
                     }
                 }
             }, "SEDB faction chat from Discord");
+        }
+
+        /// <summary>
+        /// The text a Discord message gets in game: the converted content, then a note for each
+        /// attachment and sticker, which the game cannot show ("[картинка]", "[файл: name]",
+        /// "[стикер: name]"). Empty when there is nothing to show (e.g. a bot's embed only).
+        /// </summary>
+        private string GetGameText(DiscordMessage message)
+        {
+            var parts = new List<string>();
+
+            var text = MentionIDToName(message)?.Trim();
+            if (!string.IsNullOrEmpty(text))
+                parts.Add(text);
+
+            if (message.Attachments != null)
+            {
+                foreach (var attachment in message.Attachments)
+                {
+                    var isImage = attachment.MediaType?.StartsWith("image/", StringComparison.OrdinalIgnoreCase)
+                        ?? attachment.Width.HasValue;
+                    parts.Add(isImage ? "[картинка]" : $"[файл: {attachment.FileName}]");
+                }
+            }
+
+            if (message.Stickers != null)
+            {
+                foreach (var sticker in message.Stickers)
+                    parts.Add($"[стикер: {sticker.Name}]");
+            }
+
+            return string.Join(" ", parts);
         }
 
         /// <summary>
