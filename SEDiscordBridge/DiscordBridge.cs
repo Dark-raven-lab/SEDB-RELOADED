@@ -947,33 +947,87 @@ namespace SEDiscordBridge
             return msg;
         }
 
+        // Discord markup that the game would show as it is: <@id> and <@!id> (user), <@&id> (role),
+        // <#id> (channel), <:name:id> and <a:name:id> (custom emoji), <t:unix> and <t:unix:style> (time).
+        private static readonly Regex DiscordMarkupRegex = new Regex(
+            @"<(?:(?<kind>@!?|@&|#)(?<id>\d+)|a?:(?<emoji>\w+):\d+|t:(?<time>-?\d+)(?::[tTdDfFR])?)>",
+            RegexOptions.Compiled);
+
+        /// <summary>
+        /// The message text as the game shows it: mentions become "@name", "@role" and "#channel",
+        /// custom emoji ":name:", timestamps the server's local time. Names come from the message and
+        /// the cache; a member is fetched only for a nickname the cache does not have. Unknown ids stay as they are.
+        /// </summary>
         private string MentionIDToName(DiscordMessage ddMsg)
         {
-            string msg = ddMsg.Content;
-            var parts = msg.Split(' ');
-            foreach (string part in parts)
+            var msg = ddMsg.Content;
+            if (string.IsNullOrEmpty(msg) || msg.IndexOf('<') < 0)
+                return msg;
+
+            var guild = ddMsg.Channel?.Guild;
+            return DiscordMarkupRegex.Replace(msg, m =>
             {
-                if (part.StartsWith("<@!") && part.EndsWith(">"))
+                try
                 {
-                    try
+                    if (m.Groups["emoji"].Success)
+                        return $":{m.Groups["emoji"].Value}:";
+
+                    if (m.Groups["time"].Success)
+                        return DateTimeOffset.FromUnixTimeSeconds(long.Parse(m.Groups["time"].Value)).LocalDateTime.ToString("dd.MM.yyyy HH:mm");
+
+                    var id = ulong.Parse(m.Groups["id"].Value);
+                    switch (m.Groups["kind"].Value)
                     {
-                        ulong id = ulong.Parse(part.Substring(3, part.Length - 4));
-
-                        var name = Discord.GetUserAsync(id).Result.Username;
-                        if (Plugin.Config.UseNicks)
-                            name = ddMsg.Channel.Guild.GetMemberAsync(id).Result.Nickname;
-
-                        msg = msg.Replace(part, "@" + name);
+                        case "@&":
+                            var role = guild?.GetRole(id);
+                            return role != null ? "@" + role.Name : m.Value;
+                        case "#":
+                            var channel = guild?.GetChannel(id);
+                            return channel != null ? "#" + channel.Name : m.Value;
+                        default:
+                            var name = GetMentionedUserName(ddMsg, guild, id);
+                            return name != null ? "@" + name : m.Value;
                     }
-                    catch (FormatException) { }
                 }
-                if (part.StartsWith("<:") && part.EndsWith(">"))
+                catch (Exception e)
                 {
-                    string id = part.Substring(2, part.Length - 3);
-                    msg = msg.Replace(part, ":" + id.Split(':')[0] + ":");
+                    // A deleted user or role, an id out of range: the markup stays, the message still goes.
+                    SEDiscordBridgePlugin.Log.Debug(e, $"Could not resolve {m.Value}");
+                    return m.Value;
+                }
+            });
+        }
+
+        /// <summary>
+        /// Name of a mentioned user, by the same rule as the sender's name: with UseNicks the server
+        /// nickname, else (or without one) the username. Null when the user is unknown.
+        /// </summary>
+        private static string GetMentionedUserName(DiscordMessage ddMsg, DiscordGuild guild, ulong id)
+        {
+            DiscordMember member = null;
+            if (guild != null && guild.Members.TryGetValue(id, out var cached))
+                member = cached;
+
+            var user = (DiscordUser)member ?? ddMsg.MentionedUsers?.FirstOrDefault(u => u.Id == id);
+            member ??= user as DiscordMember;
+
+            if (Plugin.Config.UseNicks && member == null && guild != null)
+            {
+                try
+                {
+                    member = guild.GetMemberAsync(id).Result;
+                }
+                catch (Exception e) when (user != null)
+                {
+                    // Left the server: the username from the message will do.
+                    SEDiscordBridgePlugin.Log.Debug(e, $"Could not fetch member {id}");
                 }
             }
-            return msg;
+
+            if (Plugin.Config.UseNicks && !string.IsNullOrWhiteSpace(member?.Nickname))
+                return member.Nickname;
+
+            return (member ?? user)?.Username;
         }
 
         private void OnCommandResponse(DiscordChannel channel, string message, string sender = "Server", string font = "White")
