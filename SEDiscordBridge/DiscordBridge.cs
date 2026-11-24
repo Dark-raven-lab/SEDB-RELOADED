@@ -588,17 +588,6 @@ namespace SEDiscordBridge
         }
 
         /// <summary>
-        /// Display name of the user in the first guild the bot is in, or null when the bot is in no guild.
-        /// </summary>
-        public string GetName(ulong userID)
-        {
-            foreach (var guildId in Discord.Guilds.Keys)
-                return Discord.GetGuildAsync(guildId).Result.GetMemberAsync(userID).Result.DisplayName;
-
-            return null;
-        }
-
-        /// <summary>
         /// The "{ts}" placeholder value: local date and time.
         /// </summary>
         private static string Timestamp()

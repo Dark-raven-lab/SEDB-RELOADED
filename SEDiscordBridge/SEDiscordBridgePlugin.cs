@@ -8,7 +8,6 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
-using System.Reflection;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
@@ -19,7 +18,6 @@ using Torch.API;
 using Torch.API.Managers;
 using Torch.API.Plugins;
 using Torch.API.Session;
-using Torch.Managers;
 using Torch.Managers.ChatManager;
 using Torch.Server;
 using Torch.Session;
@@ -37,8 +35,6 @@ namespace SEDiscordBridge
 
         public bool IsRestart { get; set; } = false;
 
-        public MethodInfo InjectDiscordIDMethod = null;
-
         private UserControl _control;
         private TorchSessionManager _sessionManager;
         private ChatManagerServer _chatmanager;
@@ -46,7 +42,6 @@ namespace SEDiscordBridge
         private IMultiplayerManagerBase _multibase;
         private readonly List<PendingChatMessage> _uniqueMessages = new List<PendingChatMessage>();
         private Timer _timer;
-        public bool DEBUG = false;
         private TorchServer torchServer;
 
         // Steam ids that joined and whose character has not spawned yet ("Join" message pending).
@@ -172,18 +167,10 @@ namespace SEDiscordBridge
                 if (!Config.Enabled) return;
 
                 if (!Config.GoodBotToDiscord && msg.Author == "Good.bot")
-                {
-                    if (DEBUG)
-                        Log.Info("Message Received from Good.bot! Not sending it...");
-
                     return;
-                }
 
                 if (msg.AuthorSteamId != null && !pending.Muted)
                 {
-                    if (DEBUG)
-                        Log.Info($"Recieved messages with valid SID {msg.Author} | {msg.Message} | {msg.Target} | {msg.AuthorSteamId}");
-
                     switch (msg.Channel)
                     {
                         case ChatChannel.Global:
@@ -199,9 +186,6 @@ namespace SEDiscordBridge
                 }
                 else if (Config.ServerToDiscord && msg.Channel == ChatChannel.Global && !msg.Message.StartsWith(Config.CommandPrefix) && msg.Target == 0)
                 {
-                    if (DEBUG)
-                        Log.Info($"Recieved messages with no SID {msg.Author} | {msg.Message} | {msg.Target}");
-
                     await DDBridge.SendChatMessage(msg.Author, msg.Message, fromServer: true);
                 }
             }
@@ -252,49 +236,6 @@ namespace SEDiscordBridge
             DetachSessionHandlers();
         }
 
-        /// <summary>
-        /// Finds Essentials' InsertDiscordID method (LoadRanks).
-        /// </summary>
-        public void ReflectEssentials()
-        {
-            var essentialsId = new Guid("cbfdd6ab-4cda-4544-a201-f73efa3d46c0");
-            var pluginManager = Torch.Managers.GetManager<PluginManager>();
-
-            if (!pluginManager.Plugins.TryGetValue(essentialsId, out ITorchPlugin essentials))
-            {
-                Log.Info("Essentials Plugin not found! ");
-                return;
-            }
-
-            try
-            {
-                foreach (var method in essentials.GetType().GetMethods())
-                {
-                    if (method.Name == "InsertDiscordID")
-                        InjectDiscordIDMethod = method;
-                }
-            }
-            catch (Exception e)
-            {
-                Log.Warn(e, "failure");
-            }
-        }
-
-        /// <summary>
-        /// Role id → role name of the user in every guild the bot is in.
-        /// </summary>
-        public Dictionary<ulong, string> GetRoles(ulong userID)
-        {
-            var roleData = new Dictionary<ulong, string>();
-            foreach (var guildId in DiscordBridge.Discord.Guilds.Keys)
-            {
-                var guild = DiscordBridge.Discord.GetGuildAsync(guildId).Result;
-                foreach (var role in guild.GetMemberAsync(userID).Result.Roles)
-                    roleData.Add(role.Id, role.Name);
-            }
-            return roleData;
-        }
-
         public void LoadSEDB()
         {
             lock (_bridgeLock)
@@ -302,9 +243,6 @@ namespace SEDiscordBridge
                 if (DDBridge == null)
                     DDBridge = new DiscordBridge(this);
             }
-
-            if (Config.LoadRanks)
-                ReflectEssentials();
 
             if (Config.BotToken.Length <= 0)
             {

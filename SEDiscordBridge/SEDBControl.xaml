@@ -20,7 +20,6 @@
         <Label x:Name="popupTarget" FontWeight="Bold" FontSize="16" Content="Основные настройки:" />
         <CheckBox Content="Включён" Margin="3" IsChecked="{Binding Enabled}" ToolTip="Включить или выключить SEDiscordBridge"/>
         <CheckBox Content="Запускать бота до старта сервера" Margin="3" IsChecked="{Binding PreLoad}" ToolTip="Подключать бота ещё до загрузки мира. Удобно, чтобы проверить, что бот подключается"/>
-        <CheckBox Content="Загружать ранги Essentials" IsChecked="{Binding LoadRanks}" ToolTip="Загружать ранги из плагина Essentials" Width="604"/>
         <Label Height="20">
             <LineBreak/>
         </Label>
