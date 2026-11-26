@@ -58,7 +58,9 @@ namespace SEDiscordBridge
 
             var message = formatter(state, exception);
 
-            if (IsRoutineWarning(logLevel, eventId, message))
+            // Routine floods and repeated errors of a Discord outage (see DiscordOutage) go to Debug.
+            if (IsRoutineWarning(logLevel, eventId, message)
+                || (logLevel == MsLogLevel.Error && DiscordOutage.HideLibraryError(eventId.Name, exception)))
             {
                 logLevel = MsLogLevel.Debug;
                 if (!IsEnabled(logLevel))

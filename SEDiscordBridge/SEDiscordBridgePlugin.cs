@@ -458,7 +458,7 @@ namespace SEDiscordBridge
                 _offlineSince ??= now;
                 var offline = now - _offlineSince.Value;
                 if (offline >= OfflineLimit)
-                    return RecreateDiscordClient(bridge, $"not connected for {offline.TotalSeconds:0} s");
+                    return RecreateDiscordClient(bridge, $"not connected for {offline.TotalSeconds:0} s", DiscordOutage.HideRebuild());
                 return false;
             }
 
@@ -478,7 +478,8 @@ namespace SEDiscordBridge
             return false;
         }
 
-        private bool RecreateDiscordClient(DiscordBridge oldBridge, string reason)
+        /// <param name="quiet">A repeated rebuild in the same outage (see DiscordOutage): logged as Debug.</param>
+        private bool RecreateDiscordClient(DiscordBridge oldBridge, string reason, bool quiet = false)
         {
             lock (_bridgeLock)
             {
@@ -486,7 +487,10 @@ namespace SEDiscordBridge
                 if (DDBridge != oldBridge)
                     return false;
 
-                Log.Warn($"Recreating the Discord client: {reason}");
+                if (quiet)
+                    Log.Debug($"Recreating the Discord client: {reason}");
+                else
+                    Log.Warn($"Recreating the Discord client: {reason}");
                 _offlineSince = null;
                 _zeroPingSince = null;
 

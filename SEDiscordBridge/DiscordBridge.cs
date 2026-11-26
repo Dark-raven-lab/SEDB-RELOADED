@@ -76,6 +76,9 @@ namespace SEDiscordBridge
         {
             _stopped = true;
             Ready = false;
+            // No SocketClosed comes from a stopped client; without this, the next client's failures
+            // (after !sedb reload or a ping-0 rebuild) would count as errors while connected.
+            DiscordOutage.Disconnected();
 
             var client = _client;
             if (client == null)
@@ -297,6 +300,7 @@ namespace SEDiscordBridge
             ResetSentStatus();
             Ready = true;
             SEDiscordBridgePlugin.Log.Info(logMessage);
+            DiscordOutage.Connected();
 
             // Status messages that waited for the connection go first, then the pending "Started".
             if (HasQueuedStatusMessages)
@@ -307,6 +311,7 @@ namespace SEDiscordBridge
         private Task Discord_SocketError(DiscordClient discord, SocketCloseEventArgs e)
         {
             Ready = false;
+            DiscordOutage.Disconnected();
 
             SEDiscordBridgePlugin.Log.Warn($"Discord connection closed ({e.CloseCode}, '{e.CloseMessage}')");
 
@@ -327,6 +332,7 @@ namespace SEDiscordBridge
             // sees IsZombie and rebuilds the client on its next tick.
             Ready = false;
             IsZombie = true;
+            DiscordOutage.Disconnected();
             SEDiscordBridgePlugin.Log.Warn($"Discord connection is a zombie ({e.Failures} heartbeats not acknowledged); the client will be recreated");
 
             return Task.CompletedTask;
