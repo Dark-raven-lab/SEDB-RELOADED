@@ -23,16 +23,24 @@ namespace SEDiscordBridge
         private readonly StringBuilder _response = new StringBuilder();
         private CancellationTokenSource _cancelToken;
 
+        /// <summary>
+        /// Collects response lines and sends them as one message 500 ms after the last one.
+        /// </summary>
         public override void Respond(string message, string sender = "Server", string font = "Blue")
         {
-            _response.AppendLine(message);
+            CancellationToken token;
+            lock (_response)
+            {
+                _response.AppendLine(message);
 
-            if (_cancelToken != null)
-                _cancelToken.Cancel();
-            _cancelToken = new CancellationTokenSource();
+                // Restart the wait: the previous delay is cancelled and its continuation never runs.
+                _cancelToken?.Cancel();
+                _cancelToken = new CancellationTokenSource();
+                token = _cancelToken.Token;
+            }
 
-            var a = Task.Delay(500, _cancelToken.Token)
-                .ContinueWith((t) =>
+            _ = Task.Delay(500, token)
+                .ContinueWith(t =>
                 {
                     string chunk;
                     lock (_response)
@@ -40,8 +48,20 @@ namespace SEDiscordBridge
                         chunk = _response.ToString();
                         _response.Clear();
                     }
-                    OnResponse.Invoke(ResponeChannel, chunk, sender, font);
-                });
+
+                    if (chunk.Length == 0)
+                        return;
+
+                    try
+                    {
+                        OnResponse?.Invoke(ResponeChannel, chunk, sender, font);
+                    }
+                    catch (Exception e)
+                    {
+                        // An exception here would vanish with the continuation task; log it instead.
+                        SEDiscordBridgePlugin.Log.Error(e, "Could not send the command response to Discord");
+                    }
+                }, TaskContinuationOptions.OnlyOnRanToCompletion);
         }
     }
 }

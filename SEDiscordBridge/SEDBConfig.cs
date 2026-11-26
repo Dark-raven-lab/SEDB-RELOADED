@@ -11,9 +11,6 @@ namespace SEDiscordBridge
         private bool _preLoad = true;
         public bool PreLoad { get => _preLoad; set => SetValue(ref _preLoad, value); }
 
-        private bool _loadRanks = true;
-        public bool LoadRanks { get => _loadRanks; set => SetValue(ref _loadRanks, value); }
-
         private bool _embed = false;
         public bool Embed { get => _embed; set => SetValue(ref _embed, value); }
 
@@ -52,6 +49,13 @@ namespace SEDiscordBridge
 
         private bool _serverToDiscord = false;
         public bool ServerToDiscord { get => _serverToDiscord; set => SetValue(ref _serverToDiscord, value); }
+
+        // Server/plugin messages in the global chat; empty = use Format. "-# " = Discord small grey text.
+        private string _serverFormat = "-# {p}: {msg}";
+        public string ServerFormat { get => _serverFormat; set => SetValue(ref _serverFormat, value); }
+
+        private bool _serverSilent = true;
+        public bool ServerSilent { get => _serverSilent; set => SetValue(ref _serverSilent, value); }
 
         private string _serverName = "Server";
         public string ServerName { get => _serverName; set => SetValue(ref _serverName, value); }
@@ -136,5 +140,9 @@ namespace SEDiscordBridge
 
         private ObservableCollection<string> _cmdPerms = new ObservableCollection<string>();
         public ObservableCollection<string> CommandPerms { get => _cmdPerms; set => SetValue(ref _cmdPerms, value); }
+
+        // Lowest DSharpPlus log level written to the Torch log: Trace, Debug, Information, Warning, Error, Critical.
+        private string _discordLogLevel = "Information";
+        public string DiscordLogLevel { get => _discordLogLevel; set => SetValue(ref _discordLogLevel, value); }
     }
 }

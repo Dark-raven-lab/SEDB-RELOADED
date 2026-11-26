@@ -1,7 +1,5 @@
 ﻿using DSharpPlus.Entities;
-using System.Collections.Generic;
 using System.Collections.ObjectModel;
-using System.Data;
 using System.Diagnostics;
 using System.Linq;
 using System.Windows;
