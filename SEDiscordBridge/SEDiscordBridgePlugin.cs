@@ -8,6 +8,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
@@ -120,6 +121,18 @@ namespace SEDiscordBridge
             public TorchChatMessage Msg;
             public bool Muted;
             public string FactionName;
+            public bool FromRealPlayer;
+        }
+
+        /// <summary>
+        /// True when the Steam id belongs to a connected human player; bots and NPC identities are not real
+        /// players. Replaces the old "the id starts with 7" check. Call on the game thread.
+        /// </summary>
+        private static bool IsRealPlayer(ulong? steamId)
+        {
+            return steamId != null && steamId.Value != 0
+                && MySession.Static?.Players.TryGetPlayerBySteamId(steamId.Value, out var player) == true
+                && player.IsRealPlayer;
         }
 
         private void MessageReceived(TorchChatMessage msg, ref bool consumed)
@@ -130,7 +143,10 @@ namespace SEDiscordBridge
             {
                 pending.Muted = msg.AuthorSteamId != null && ChatManager != null && ChatManager.MutedUsers.Contains((ulong)msg.AuthorSteamId);
                 if (msg.Channel == ChatChannel.Faction)
+                {
                     pending.FactionName = MySession.Static?.Factions.TryGetFactionById(msg.Target)?.Name;
+                    pending.FromRealPlayer = IsRealPlayer(msg.AuthorSteamId);
+                }
             }
             catch (Exception e)
             {
@@ -197,8 +213,7 @@ namespace SEDiscordBridge
                             await bridge.SendChatMessage(msg.Author, msg.Message);
                             break;
                         case ChatChannel.Faction:
-                            // Real Steam ids start with 7; others are not players.
-                            if (msg.AuthorSteamId.ToString().StartsWith("7") && pending.FactionName != null)
+                            if (pending.FromRealPlayer && pending.FactionName != null)
                                 await bridge.SendFacChatMessage(msg.Author, msg.Message, pending.FactionName);
                             break;
                     }
@@ -316,7 +331,15 @@ namespace SEDiscordBridge
         {
             if (_timer != null) StopTimer();
 
-            _timer = new Timer(Config.StatusInterval);
+            // Below 1 s the timer would flood Discord with presence updates; 0 or less throws.
+            var interval = Config.StatusInterval;
+            if (interval < MinStatusInterval)
+            {
+                Log.Warn($"StatusInterval {interval} ms is below {MinStatusInterval} ms; using {MinStatusInterval} ms");
+                interval = MinStatusInterval;
+            }
+
+            _timer = new Timer(interval);
             _timer.Elapsed += Timer_Elapsed;
             _timer.Enabled = true;
         }
@@ -332,12 +355,20 @@ namespace SEDiscordBridge
             }
         }
 
-        // Timer_Elapsed state: sim-speed warning tick counter, uptime start, watchdog timestamps.
-        private int i = 0;
-        private DateTime timerStart = new DateTime(0);
+        // Timer_Elapsed state: uptime, sim-speed warning times, watchdog timestamps.
+        // The uptime starts at the first tick with the simulation running; a Stopwatch does not jump when
+        // the clock is changed (DST, time sync) the way local DateTime differences did.
+        private readonly System.Diagnostics.Stopwatch _uptime = new System.Diagnostics.Stopwatch();
+        private DateTime? _simLowSince;
+        private DateTime? _lastSimWarning;
         private DateTime? _offlineSince;
         private DateTime? _zeroPingSince;
         private int _tickRunning = 0;
+
+        private const int MinStatusInterval = 1000;
+
+        // A sim-speed warning goes out after the speed stays below SimThresh this long.
+        private static readonly TimeSpan SimLowDelay = TimeSpan.FromMinutes(1);
 
         // Watchdog limits in time, not timer ticks: StatusInterval is a status setting and may be large.
         private static readonly TimeSpan OfflineLimit = TimeSpan.FromMinutes(2);
@@ -351,7 +382,7 @@ namespace SEDiscordBridge
 
             try
             {
-                OnTimerTick(e);
+                OnTimerTick();
             }
             finally
             {
@@ -359,7 +390,7 @@ namespace SEDiscordBridge
             }
         }
 
-        private void OnTimerTick(ElapsedEventArgs e)
+        private void OnTimerTick()
         {
             var bridge = DDBridge;
             if (!Config.Enabled || bridge == null) return;
@@ -375,18 +406,23 @@ namespace SEDiscordBridge
                 return;
 
             if (Torch.CurrentSession == null || torchServer.SimulationRatio <= 0f)
+            {
                 bridge.SendStatus(Config.StatusPre, UserStatus.DoNotDisturb);
+                // A low-speed minute must be counted while the simulation runs, not across a pause.
+                _simLowSince = null;
+            }
             else
             {
-                if (timerStart.Ticks == 0) timerStart = e.SignalTime;
+                if (!_uptime.IsRunning)
+                    _uptime.Start();
 
                 string status = Config.Status;
-                DateTime upTime = new DateTime(e.SignalTime.Subtract(timerStart).Ticks);
+                var upTime = _uptime.Elapsed;
 
                 // Every {uptime@...} takes the format of the first one.
                 var match = UptimeRegex.Match(status);
                 if (match.Success)
-                    status = UptimeRegex.Replace(status, upTime.ToString(match.Groups[1].Value));
+                    status = UptimeRegex.Replace(status, FormatUptime(upTime, match.Groups[1].Value));
 
                 var playersCount = MySession.Static.Players.GetOnlinePlayers().Count(p => p.IsRealPlayer);
 
@@ -398,41 +434,121 @@ namespace SEDiscordBridge
                 bridge.SendStatus(status, playersCount > 0 ? UserStatus.Online : UserStatus.Idle);
 
                 if (Config.SimPing)
+                    CheckSimSpeed(bridge, playersCount);
+            }
+        }
+
+        /// <summary>
+        /// Sim-speed warning: sent once the speed stays below SimThresh for a minute with players online, then
+        /// again at most every SimCooldown seconds while it stays low. The old version counted timer ticks:
+        /// DivideByZeroException with StatusInterval below 1000 ms, times that depended on the interval, and
+        /// after the first warning a new drop had to last the whole cooldown, even hours later.
+        /// </summary>
+        private void CheckSimSpeed(DiscordBridge bridge, int playersCount)
+        {
+            var now = DateTime.UtcNow;
+            var simSpeed = torchServer.SimulationRatio;
+
+            if (simSpeed >= Config.SimThresh)
+            {
+                // The speed has to stay low for a whole minute in a row.
+                _simLowSince = null;
+                return;
+            }
+
+            _simLowSince ??= now;
+            if (playersCount == 0 || now - _simLowSince.Value < SimLowDelay)
+                return;
+
+            if (_lastSimWarning != null && now - _lastSimWarning.Value < TimeSpan.FromSeconds(Math.Max(0, Config.SimCooldown)))
+                return;
+
+            // SendSimMessage sends nothing while offline; wait, so the warning goes out after the reconnect
+            // if the speed is still low, instead of being lost with the cooldown used up.
+            if (!bridge.Ready)
+                return;
+
+            _lastSimWarning = now;
+            Task.Run(() => bridge.SendSimMessage(Config.SimMessage));
+            Log.Warn($"Simulation warning sent (sim speed {simSpeed:0.00} below {Config.SimThresh:0.00})");
+        }
+
+        /// <summary>
+        /// Formats the uptime for {uptime@format}. Tokens: d/dd days, H/HH (or h/hh) hours, m/mm minutes,
+        /// s/ss seconds; text in quotes and a character after a backslash are copied as is (a 'd' there is
+        /// not a day token). Any other character is copied too. Without a day token
+        /// the hours go past 24: "HH:mm:ss" gives 27:15:03, "d.HH:mm" gives 1.03:15. The old version formatted
+        /// a DateTime, so the hours wrapped at 24 and "dd" started at 01 (day of the month).
+        /// </summary>
+        internal static string FormatUptime(TimeSpan uptime, string format)
+        {
+            if (uptime < TimeSpan.Zero)
+                uptime = TimeSpan.Zero;
+            if (string.IsNullOrEmpty(format))
+                format = "HH:mm:ss";
+
+            // Pass 1 finds a day token, pass 2 writes; a 'd' in quoted or escaped text is not a token.
+            var hasDays = false;
+            var sb = new StringBuilder();
+            for (var pass = 0; pass < 2; pass++)
+            {
+                for (var pos = 0; pos < format.Length; pos++)
                 {
-                    if (torchServer.SimulationRatio < Config.SimThresh)
+                    var c = format[pos];
+
+                    if (c == '\\' && pos + 1 < format.Length)
                     {
-                        //condition
-                        if (i == DiscordBridge.MinIncrement && DiscordBridge.Locked != 1 && playersCount > 0)
-                        {
-                            Task.Run(() => bridge.SendSimMessage(Config.SimMessage));
-                            i = 0;
-                            DiscordBridge.Locked = 1;
-                            DiscordBridge.FirstWarning = 1;
-                            DiscordBridge.CooldownNeutral = 0;
-                            Log.Warn("Simulation warning sent!");
-                        }
-
-                        if (DiscordBridge.FirstWarning == 1 && DiscordBridge.CooldownNeutral.ToString("00") == "60" && playersCount > 0)
-                        {
-                            Task.Run(() => bridge.SendSimMessage(Config.SimMessage));
-                            Log.Warn("Simulation warning sent!");
-                            DiscordBridge.CooldownNeutral = 0;
-                            i = 0;
-
-                        }
-
-                        DiscordBridge.CooldownNeutral += (60 / DiscordBridge.Factor);
-                        i++;
+                        pos++;
+                        if (pass == 1)
+                            sb.Append(format[pos]);
+                        continue;
                     }
-                    else
+
+                    if (c == '\'' || c == '"')
                     {
-                        //reset counter whenever Sim speed warning threshold is not met meaning that sim speed has to stay below
-                        //the set threshold for a consecutive minuete to trigger warning
-                        i = 0;
-                        DiscordBridge.CooldownNeutral = 0;
+                        var close = format.IndexOf(c, pos + 1);
+                        if (close < 0)
+                            close = format.Length;
+                        if (pass == 1)
+                            sb.Append(format, pos + 1, close - pos - 1);
+                        pos = close;
+                        continue;
                     }
+
+                    var run = 1;
+                    while (pos + run < format.Length && format[pos + run] == c)
+                        run++;
+                    pos += run - 1;
+
+                    if (pass == 0)
+                    {
+                        hasDays |= c == 'd';
+                        continue;
+                    }
+
+                    AppendUptimeToken(sb, c, run, uptime, hasDays);
                 }
             }
+            return sb.ToString();
+        }
+
+        /// <summary>Writes one run of the same format character: a value (two digits for a doubled letter) or the text as is.</summary>
+        private static void AppendUptimeToken(StringBuilder sb, char c, int run, TimeSpan uptime, bool hasDays)
+        {
+            long value;
+            switch (c)
+            {
+                case 'd': value = (long)uptime.TotalDays; break;
+                case 'H':
+                case 'h': value = hasDays ? uptime.Hours : (long)uptime.TotalHours; break;
+                case 'm': value = uptime.Minutes; break;
+                case 's': value = uptime.Seconds; break;
+                default:
+                    sb.Append(c, run);
+                    return;
+            }
+
+            sb.Append(value.ToString(run >= 2 ? "00" : "0"));
         }
 
         /// <summary>
