@@ -48,23 +48,9 @@ namespace SEDiscordBridge
         /// <summary>Gateway latency of this bridge's client, 0 until a heartbeat is acknowledged.</summary>
         public int Ping => _client?.Ping ?? 0;
 
-        public static int Cooldown;
-        public static decimal Increment;
-        public static decimal Factor;
-        public static decimal CooldownNeutral;
-        public static int FirstWarning;
-        public static decimal MinIncrement;
-        public static decimal Locked;
         public DiscordBridge(SEDiscordBridgePlugin plugin)
         {
             Plugin = plugin;
-
-            Cooldown = plugin.Config.SimCooldown;
-            Increment = (plugin.Config.StatusInterval / 1000);
-            Factor = plugin.Config.SimCooldown / Increment;
-            Increment = plugin.Config.SimCooldown / Increment;
-            MinIncrement = 60 / (plugin.Config.StatusInterval / 1000);
-            Locked = 0;
             RegisterDiscord();
         }
 

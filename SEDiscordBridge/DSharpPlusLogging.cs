@@ -59,7 +59,7 @@ namespace SEDiscordBridge
             var message = formatter(state, exception);
 
             // Routine floods and repeated errors of a Discord outage (see DiscordOutage) go to Debug.
-            if (IsRoutineWarning(logLevel, eventId, message)
+            if (IsRoutineMessage(logLevel, eventId, message)
                 || (logLevel == MsLogLevel.Error && DiscordOutage.HideLibraryError(eventId.Name, exception)))
             {
                 logLevel = MsLogLevel.Debug;
@@ -74,18 +74,26 @@ namespace SEDiscordBridge
         }
 
         /// <summary>
-        /// Warnings that are routine and come in floods, so they are logged as Debug:
-        /// "Pre-emptive ratelimit triggered" (DSharpPlus waits before a request on its own; one burst of
-        /// messages gave 1359 lines in a minute) and "Unknown event" (gateway events this DSharpPlus
-        /// version does not know, e.g. GUILD_AUDIT_LOG_ENTRY_CREATE).
+        /// Routine messages that come in floods, so they are logged as Debug:
+        /// - Warning "Pre-emptive ratelimit triggered": DSharpPlus waits before a request on its own; one burst
+        ///   of messages gave 1359 lines in a minute;
+        /// - Warning "Unknown event": gateway events this DSharpPlus version does not know,
+        ///   e.g. GUILD_AUDIT_LOG_ENTRY_CREATE;
+        /// - Error "Ratelimit hit, requeueing request": Discord answered 429, DSharpPlus waits and sends the
+        ///   request again by itself; seen after each restart when join messages go out in a burst.
         /// </summary>
-        private static bool IsRoutineWarning(MsLogLevel level, EventId eventId, string message)
+        private static bool IsRoutineMessage(MsLogLevel level, EventId eventId, string message)
         {
-            if (level != MsLogLevel.Warning)
-                return false;
-
-            return eventId.Name == "RatelimitPreemptive"
-                || (eventId.Name == "WebSocketReceive" && message.StartsWith("Unknown event", StringComparison.Ordinal));
+            switch (level)
+            {
+                case MsLogLevel.Warning:
+                    return eventId.Name == "RatelimitPreemptive"
+                        || (eventId.Name == "WebSocketReceive" && message.StartsWith("Unknown event", StringComparison.Ordinal));
+                case MsLogLevel.Error:
+                    return eventId.Name == "RatelimitHit" && message.IndexOf("requeueing", StringComparison.Ordinal) >= 0;
+                default:
+                    return false;
+            }
         }
 
         /// <summary>

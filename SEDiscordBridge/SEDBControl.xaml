@@ -179,7 +179,7 @@
         <Label FontWeight="Bold" FontSize="16" Content="Статус бота:" />
         <CheckBox Content="Показывать статус бота" Margin="3" IsChecked="{Binding UseStatus}" />
         <StackPanel Orientation="Horizontal">
-            <TextBox Width="180" Text="{Binding StatusInterval}" ToolTip="Интервал обновления статуса бота в миллисекундах. 1000 мс = 1 секунда" Margin="3" />
+            <TextBox Width="180" Text="{Binding StatusInterval}" ToolTip="Интервал обновления статуса бота в миллисекундах, не меньше 1000. 1000 мс = 1 секунда" Margin="3" />
             <Label Content="Интервал обновления статуса (мс)"/>
         </StackPanel>
         <StackPanel Orientation="Horizontal">
@@ -187,7 +187,7 @@
             <Label Content="Статус во время запуска"/>
         </StackPanel>
         <StackPanel Orientation="Horizontal">
-            <TextBox Width="180" Text="{Binding Status}" ToolTip="Текст статуса бота. Подстановки: {ss} — скорость симуляции, {p} — игроков онлайн, {mc} — число модов, {mp} — максимум игроков, {uptime@HH:mm:ss} — время работы" Margin="3" />
+            <TextBox Width="180" Text="{Binding Status}" ToolTip="Текст статуса бота. Подстановки: {ss} — скорость симуляции, {p} — игроков онлайн, {mc} — число модов, {mp} — максимум игроков, {uptime@HH:mm:ss} — время работы (без d часы идут дальше 24; с днями: {uptime@d.HH:mm})" Margin="3" />
             <Label Content="Статус бота"/>
         </StackPanel>
 
