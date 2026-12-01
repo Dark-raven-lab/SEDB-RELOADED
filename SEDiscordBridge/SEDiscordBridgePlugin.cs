@@ -398,9 +398,11 @@ namespace SEDiscordBridge
             if (CheckDiscordConnection(bridge))
                 return;
 
-            // Retries status messages left by a network error while the gateway stayed connected.
+            // Retries status and chat messages left by a network error while the gateway stayed connected.
             if (bridge.Ready && DiscordBridge.HasQueuedStatusMessages)
                 Task.Run(() => bridge.FlushStatusMessages(wait: false));
+            if (bridge.Ready && DiscordBridge.HasQueuedChatMessages)
+                Task.Run(() => bridge.FlushChatMessages(wait: false));
 
             if (!Config.UseStatus)
                 return;

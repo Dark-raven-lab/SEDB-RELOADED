@@ -59,7 +59,7 @@ namespace SEDiscordBridge
             var message = formatter(state, exception);
 
             // Routine floods and repeated errors of a Discord outage (see DiscordOutage) go to Debug.
-            if (IsRoutineMessage(logLevel, eventId, message)
+            if (IsRoutineMessage(logLevel, eventId, message, exception)
                 || (logLevel == MsLogLevel.Error && DiscordOutage.HideLibraryError(eventId.Name, exception)))
             {
                 logLevel = MsLogLevel.Debug;
@@ -70,7 +70,7 @@ namespace SEDiscordBridge
             if (!string.IsNullOrEmpty(eventId.Name))
                 message = $"[{eventId.Name}] {message}";
 
-            NLogger.Log(ToNLogLevel(logLevel, eventId, ref message), exception, message);
+            NLogger.Log(ToNLogLevel(logLevel, ref message), exception, message);
         }
 
         /// <summary>
@@ -80,9 +80,14 @@ namespace SEDiscordBridge
         /// - Warning "Unknown event": gateway events this DSharpPlus version does not know,
         ///   e.g. GUILD_AUDIT_LOG_ENTRY_CREATE;
         /// - Error "Ratelimit hit, requeueing request": Discord answered 429, DSharpPlus waits and sends the
-        ///   request again by itself; seen after each restart when join messages go out in a burst.
+        ///   request again by itself; seen after each restart when join messages go out in a burst;
+        /// - Error WebSocketReceiveFailure "Socket handler suppressed an exception" with a
+        ///   NullReferenceException: a DSharpPlus bug inside HandleSocketMessageAsync when the connection
+        ///   drops (28 in 4 days on prod), harmless: the library reconnects. Other exceptions stay errors;
+        /// - Critical "Connection terminated (code, message)" (ConnectionClose): the plugin already logs
+        ///   each close as "Discord connection closed", so this was the second line of every drop.
         /// </summary>
-        private static bool IsRoutineMessage(MsLogLevel level, EventId eventId, string message)
+        private static bool IsRoutineMessage(MsLogLevel level, EventId eventId, string message, Exception exception)
         {
             switch (level)
             {
@@ -90,7 +95,10 @@ namespace SEDiscordBridge
                     return eventId.Name == "RatelimitPreemptive"
                         || (eventId.Name == "WebSocketReceive" && message.StartsWith("Unknown event", StringComparison.Ordinal));
                 case MsLogLevel.Error:
-                    return eventId.Name == "RatelimitHit" && message.IndexOf("requeueing", StringComparison.Ordinal) >= 0;
+                    return (eventId.Name == "RatelimitHit" && message.IndexOf("requeueing", StringComparison.Ordinal) >= 0)
+                        || (eventId.Name == "WebSocketReceiveFailure" && exception is NullReferenceException);
+                case MsLogLevel.Critical:
+                    return eventId.Name == "ConnectionClose";
                 default:
                     return false;
             }
@@ -98,10 +106,10 @@ namespace SEDiscordBridge
 
         /// <summary>
         /// Torch writes only Info and above to Torch-*.log, so Debug and Trace are written as Info with
-        /// their level in the text. DSharpPlus logs a routine reconnect ("Connection terminated ...,
-        /// reconnecting", event ConnectionClose) as Critical; that one becomes Warn, other Criticals Error.
+        /// their level in the text. Critical becomes Error with its level in the text (the routine
+        /// ConnectionClose one is Debug by now, see IsRoutineMessage).
         /// </summary>
-        private static NLogLevel ToNLogLevel(MsLogLevel level, EventId eventId, ref string message)
+        private static NLogLevel ToNLogLevel(MsLogLevel level, ref string message)
         {
             switch (level)
             {
@@ -117,7 +125,7 @@ namespace SEDiscordBridge
                     return NLogLevel.Error;
                 default:
                     message = $"[{level}] {message}";
-                    return eventId.Name == "ConnectionClose" ? NLogLevel.Warn : NLogLevel.Error;
+                    return NLogLevel.Error;
             }
         }
 

@@ -291,6 +291,8 @@ namespace SEDiscordBridge
             // Status messages that waited for the connection go first, then the pending "Started".
             if (HasQueuedStatusMessages)
                 Task.Run(() => FlushStatusMessages(wait: true));
+            if (HasQueuedChatMessages)
+                Task.Run(() => FlushChatMessages(wait: true));
             SendPendingStatusMessage();
         }
 
@@ -389,7 +391,7 @@ namespace SEDiscordBridge
         /// </summary>
         public async Task SendChatMessage(string user, string msg, bool fromServer = false)
         {
-            if (lastMessage.Equals(user + msg) || !Ready)
+            if (lastMessage.Equals(user + msg))
                 return;
 
             var format = Plugin.Config.Format;
@@ -402,47 +404,137 @@ namespace SEDiscordBridge
             }
 
             foreach (var chanID in Plugin.Config.ChatChannelId.Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries))
-                await SendGameMessageToChannel(chanID, user, msg, format, silent).ConfigureAwait(false);
+                EnqueueChatMessage(chanID, user, msg, format, silent);
+            await FlushChatMessages(wait: true).ConfigureAwait(false);
         }
 
         public async Task SendFacChatMessage(string user, string msg, string facName)
         {
-            if (!Ready)
-                return;
-
             // Entries are "Faction:channelId"; one without ':' is skipped instead of breaking the others.
             foreach (var entry in Plugin.Config.FactionChannels.Select(c => c.Split(':')).Where(p => p.Length > 1 && p[0].Equals(facName)).ToList())
-                await SendGameMessageToChannel(entry[1], user, msg, Plugin.Config.FacFormat).ConfigureAwait(false);
+                EnqueueChatMessage(entry[1], user, msg, Plugin.Config.FacFormat, silent: false);
+            await FlushChatMessages(wait: true).ConfigureAwait(false);
+        }
+
+        /// <summary>A game chat message for one Discord channel, waiting to be sent.</summary>
+        private sealed class QueuedChatMessage
+        {
+            public readonly DateTime CreatedUtc = DateTime.UtcNow;
+            public string ChannelId;
+            public string User;
+            public string Text;
+            public string Format;
+            public bool Silent;
+        }
+
+        // Game chat goes through a queue like the status messages: before v3.0.8 a message that hit a
+        // network error was lost (26 in 4 days on prod), and one sent while offline was dropped silently.
+        // Static: messages queued by a bridge that the watchdog replaced are sent by the new one.
+        private static readonly ConcurrentQueue<QueuedChatMessage> ChatQueue = new ConcurrentQueue<QueuedChatMessage>();
+        private static readonly SemaphoreSlim ChatSendLock = new SemaphoreSlim(1, 1);
+
+        public static bool HasQueuedChatMessages => !ChatQueue.IsEmpty;
+
+        private static void EnqueueChatMessage(string channelId, string user, string text, string format, bool silent)
+        {
+            ChatQueue.Enqueue(new QueuedChatMessage
+            {
+                ChannelId = channelId,
+                User = user,
+                Text = text,
+                // {ts} is the time of the message, also when it is sent later.
+                Format = format.Replace("{ts}", Timestamp()),
+                Silent = silent,
+            });
         }
 
         /// <summary>
-        /// Sends a game chat message to one Discord channel. Each channel formats the original text,
-        /// and a failure is logged for that channel only, so the other channels still get the message.
-        /// Rate limits need no retry here: DSharpPlus waits and requeues the request itself.
+        /// Sends the queued chat messages in order while connected. Stops at the first network error and
+        /// leaves that message first in the queue; the next reconnect, timer tick or chat message tries
+        /// again. With wait, waits for a flush that is already running; without, returns at once.
         /// </summary>
-        private async Task SendGameMessageToChannel(string channelId, string user, string text, string format, bool silent = false)
+        public async Task FlushChatMessages(bool wait)
         {
-            var formatted = text;
+            if (ChatQueue.IsEmpty)
+                return;
+
+            if (wait)
+                await ChatSendLock.WaitAsync().ConfigureAwait(false);
+            else if (!await ChatSendLock.WaitAsync(0).ConfigureAwait(false))
+                return;
+
             try
             {
-                DiscordChannel chann = await _client.GetChannelAsync(ulong.Parse(channelId)).ConfigureAwait(false);
+                TrimQueue(ChatQueue, "Chat");
+
+                var expired = 0;
+                while (Ready && !_stopped && ChatQueue.TryPeek(out var item))
+                {
+                    if (DateTime.UtcNow - item.CreatedUtc > MaxQueuedMessageAge)
+                    {
+                        ChatQueue.TryDequeue(out _);
+                        expired++;
+                        continue;
+                    }
+
+                    if (!await TrySendChatMessage(item).ConfigureAwait(false))
+                        break;
+
+                    ChatQueue.TryDequeue(out _);
+                }
+
+                if (expired > 0)
+                    SEDiscordBridgePlugin.Log.Warn($"Dropped {expired} chat message(s) older than {MaxQueuedMessageAge.TotalMinutes:0} min that could not be sent");
+            }
+            finally
+            {
+                ChatSendLock.Release();
+            }
+        }
+
+        /// <summary>
+        /// Sends a game chat message to one Discord channel. Each channel formats the original text.
+        /// Returns false when it should be retried later (network error, timeout, Discord server error);
+        /// true when it was sent or failed for good (logged and dropped, so the other channels still get
+        /// their copy). Rate limits need no retry here: DSharpPlus waits and requeues the request itself.
+        /// </summary>
+        private async Task<bool> TrySendChatMessage(QueuedChatMessage item)
+        {
+            var formatted = item.Text;
+            try
+            {
+                DiscordChannel chann = await _client.GetChannelAsync(ulong.Parse(item.ChannelId)).ConfigureAwait(false);
 
                 var allowedMentions = new List<IMention>();
-                formatted = await MentionNameToID(text, chann, allowedMentions).ConfigureAwait(false);
+                formatted = await MentionNameToID(item.Text, chann, allowedMentions).ConfigureAwait(false);
 
-                if (user != null)
+                if (item.User != null)
                 {
-                    formatted = format.Replace("{msg}", formatted).Replace("{p}", user).Replace("{ts}", Timestamp()).Replace("/n", "\n");
-                    formatted = ExtendSubtextToAllLines(format, formatted);
+                    formatted = item.Format.Replace("{msg}", formatted).Replace("{p}", item.User).Replace("/n", "\n");
+                    formatted = ExtendSubtextToAllLines(item.Format, formatted);
                 }
                 else
                     formatted = formatted.Replace("/n", "\n");
 
-                botId = (await SendWithAllowedMentions(chann, formatted, allowedMentions, silent).ConfigureAwait(false)).Author.Id;
+                botId = (await SendWithAllowedMentions(chann, formatted, allowedMentions, item.Silent).ConfigureAwait(false)).Author.Id;
+                QueuedSendSucceeded();
+                return true;
             }
             catch (Exception e)
             {
-                SEDiscordBridgePlugin.Log.Error(e, $"Could not send chat message to Discord channel {channelId}: {formatted}");
+                // The watchdog stopped this bridge mid-send (any error, e.g. ObjectDisposedException):
+                // the message stays queued for the new bridge.
+                if (_stopped)
+                    return false;
+
+                if (IsTransientError(e))
+                {
+                    QueuedSendFailed(e);
+                    return false;
+                }
+
+                SEDiscordBridgePlugin.Log.Error(e, $"Could not send chat message to Discord channel {item.ChannelId}: {formatted}");
+                return true;
             }
         }
 
@@ -472,7 +564,7 @@ namespace SEDiscordBridge
                 msg = msg.Replace("{p}", user).Replace("{ts}", Timestamp());
             }
 
-            EnqueueStatusMessage(msg.Replace("/n", "\n"));
+            StatusQueue.Enqueue(new QueuedStatusMessage(msg.Replace("/n", "\n")));
             FlushStatusMessages(wait: true);
         }
 
@@ -491,21 +583,48 @@ namespace SEDiscordBridge
         // Static: messages queued by a bridge that the watchdog replaced are sent by the new one.
         private static readonly ConcurrentQueue<QueuedStatusMessage> StatusQueue = new ConcurrentQueue<QueuedStatusMessage>();
         private static readonly object StatusSendLock = new object();
-        private const int MaxQueuedStatusMessages = 50;
-        private static readonly TimeSpan MaxStatusMessageAge = TimeSpan.FromMinutes(5);
         private static readonly TimeSpan StatusSendWait = TimeSpan.FromSeconds(30);
+
+        // Limits of the status and chat queues, each.
+        private const int MaxQueuedMessages = 50;
+        private static readonly TimeSpan MaxQueuedMessageAge = TimeSpan.FromMinutes(5);
+
+        // Failed sends from the status and chat queues since the last successful one.
+        private static int _queuedSendFailures;
 
         public static bool HasQueuedStatusMessages => !StatusQueue.IsEmpty;
 
-        private static void EnqueueStatusMessage(string text)
+        /// <summary>
+        /// A queued message hit a network error and waits for a retry. Only the first failure in a row is
+        /// logged: when players leave in a burst, each queued message used to log its own warning.
+        /// </summary>
+        private static void QueuedSendFailed(Exception error)
         {
-            StatusQueue.Enqueue(new QueuedStatusMessage(text));
+            if (Interlocked.Increment(ref _queuedSendFailures) == 1)
+                SEDiscordBridgePlugin.Log.Warn($"Message to Discord not sent ({error.GetType().Name}); queued messages "
+                    + "are sent when the connection is back, further failures are not logged");
+        }
 
+        /// <summary>A queued message was sent; after failures, one line says sending works again.</summary>
+        private static void QueuedSendSucceeded()
+        {
+            var failures = Interlocked.Exchange(ref _queuedSendFailures, 0);
+            if (failures > 0)
+                SEDiscordBridgePlugin.Log.Info($"Sending to Discord works again after {failures} failed attempt(s)");
+        }
+
+        /// <summary>
+        /// Drops the oldest messages above MaxQueuedMessages. Called only by a flush, under its lock: trimmed
+        /// outside it, the queue could lose the message being sent, and the flush would then remove the
+        /// next one after a successful send, so that one was lost without a trace.
+        /// </summary>
+        private static void TrimQueue<T>(ConcurrentQueue<T> queue, string kind)
+        {
             var dropped = 0;
-            while (StatusQueue.Count > MaxQueuedStatusMessages && StatusQueue.TryDequeue(out _))
+            while (queue.Count > MaxQueuedMessages && queue.TryDequeue(out _))
                 dropped++;
             if (dropped > 0)
-                SEDiscordBridgePlugin.Log.Warn($"Status message queue is full; dropped the {dropped} oldest message(s)");
+                SEDiscordBridgePlugin.Log.Warn($"{kind} message queue is full; dropped the {dropped} oldest message(s)");
         }
 
         /// <summary>
@@ -529,10 +648,12 @@ namespace SEDiscordBridge
                 if (!lockTaken)
                     return;
 
+                TrimQueue(StatusQueue, "Status");
+
                 var expired = 0;
                 while (Ready && !_stopped && StatusQueue.TryPeek(out var item))
                 {
-                    if (DateTime.UtcNow - item.CreatedUtc > MaxStatusMessageAge)
+                    if (DateTime.UtcNow - item.CreatedUtc > MaxQueuedMessageAge)
                     {
                         StatusQueue.TryDequeue(out _);
                         expired++;
@@ -546,7 +667,7 @@ namespace SEDiscordBridge
                 }
 
                 if (expired > 0)
-                    SEDiscordBridgePlugin.Log.Warn($"Dropped {expired} status message(s) older than {MaxStatusMessageAge.TotalMinutes:0} min that could not be sent");
+                    SEDiscordBridgePlugin.Log.Warn($"Dropped {expired} status message(s) older than {MaxQueuedMessageAge.TotalMinutes:0} min that could not be sent");
             }
             finally
             {
@@ -570,15 +691,20 @@ namespace SEDiscordBridge
                 // Status messages are routine, so they never give a sound or push notification.
                 // Mentions.All keeps the pings an admin wrote in the template (player names are broken).
                 botId = SendWithAllowedMentions(chann, text, Mentions.All, silent: true).Result.Author.Id;
+                QueuedSendSucceeded();
                 return true;
             }
             catch (Exception e)
             {
+                // The watchdog stopped this bridge mid-send: the message stays queued for the new bridge.
+                if (_stopped)
+                    return false;
+
                 // .Result wraps the real error in an AggregateException ("One or more errors occurred").
                 var error = (e as AggregateException)?.GetBaseException() ?? e;
                 if (IsTransientError(error))
                 {
-                    SEDiscordBridgePlugin.Log.Warn($"Status message not sent ({error.GetType().Name}); it will be sent when the connection is back");
+                    QueuedSendFailed(error);
                     return false;
                 }
 
